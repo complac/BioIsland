@@ -42,9 +42,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 // ---------- layout (device independent pixels) ----------
-const PILL_H: f32 = 46.0;
-const PILL_W_MEDIA: f32 = 480.0;
-const PILL_W_IDLE: f32 = 190.0;
+const PILL_H: f32 = 40.0;
+const PILL_W_MEDIA: f32 = 408.0;
+const PILL_W_IDLE: f32 = 170.0;
 const PANEL_W: f32 = 720.0;
 const PANEL_H: f32 = 292.0;
 const TOP: f32 = 6.0;
@@ -2007,17 +2007,17 @@ impl App {
             self.draw_pill_timer(panel, false);
             return;
         }
-        let a = (panel.h - 14.0).max(16.0);
-        let art = R::new(panel.x + 8.0, panel.y + (panel.h - a) / 2.0, a, a);
-        self.art_or_placeholder(art, 9.0);
+        let a = (panel.h - 12.0).max(16.0);
+        let art = R::new(panel.x + 7.0, panel.y + (panel.h - a) / 2.0, a, a);
+        self.art_or_placeholder(art, 8.0);
         let title = if self.mi.title.is_empty() { self.mi.app.clone() } else { self.mi.title.clone() };
-        let tr = R::new(art.x + art.w + 12.0, panel.y, panel.w - art.w - if timer { 130.0 } else { 74.0 }, panel.h);
-        self.text(&title, tr, 16.0, 600, WHITE, 0);
+        let tr = R::new(art.x + art.w + 11.0, panel.y, panel.w - art.w - if timer { 115.0 } else { 66.0 }, panel.h);
+        self.text(&title, tr, 14.0, 600, WHITE, 0);
         if timer {
             self.draw_pill_timer(panel, true);
         } else {
             let bars = self.acc().mix(WHITE, 0.55);
-            self.bars(panel.x + panel.w - 40.0, panel.cy(), 20.0, bars);
+            self.bars(panel.x + panel.w - 35.0, panel.cy(), 17.0, bars);
         }
     }
 

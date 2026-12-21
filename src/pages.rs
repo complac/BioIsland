@@ -751,10 +751,10 @@ impl App {
         };
         let col = self.acc().mix(WHITE, 0.5);
         if with_media {
-            self.text(&t, R::new(panel.x + panel.w - 96.0, panel.y, 80.0, panel.h), 15.0, 650, col, 2);
+            self.text(&t, R::new(panel.x + panel.w - 84.0, panel.y, 70.0, panel.h), 13.5, 650, col, 2);
         } else {
-            self.icon('\u{E916}', panel.x + 28.0, panel.cy(), 15.0, col);
-            self.text(&t, R::new(panel.x + 44.0, panel.y, panel.w - 58.0, panel.h), 16.0, 650, WHITE, 1);
+            self.icon('\u{E916}', panel.x + 25.0, panel.cy(), 13.5, col);
+            self.text(&t, R::new(panel.x + 39.0, panel.y, panel.w - 52.0, panel.h), 14.0, 650, WHITE, 1);
         }
     }
 }
