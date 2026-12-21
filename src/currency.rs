@@ -127,6 +127,20 @@ pub fn name(code: &str) -> &'static str {
     NAMES.iter().find(|(c, _)| *c == code).map(|(_, n)| *n).unwrap_or("")
 }
 
+/// Two decimals with thousands separators, for prices.
+pub fn money_2(v: f64) -> String {
+    let s = format!("{:.2}", v);
+    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
+    let mut out = String::new();
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{}.{}", out, frac)
+}
+
 /// Readable amount: thousands separators, more decimals for small values.
 pub fn money(v: f64) -> String {
     let decimals = if v.abs() >= 100.0 {

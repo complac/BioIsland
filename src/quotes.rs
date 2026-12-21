@@ -61,7 +61,11 @@ pub fn spawn_refresh(hwnd: isize, msg: u32, out: Arc<Mutex<Vec<Quote>>>) {
 }
 
 pub unsafe fn http_get(host: &str, path: &str) -> Option<String> {
-    let s = WinHttpOpen(w!("BioIsland"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+    http_get_ua(host, path, "BioIsland")
+}
+
+pub unsafe fn http_get_ua(host: &str, path: &str, ua: &str) -> Option<String> {
+    let s = WinHttpOpen(&HSTRING::from(ua), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
     if s.is_null() {
         return None;
     }

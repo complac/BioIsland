@@ -10,7 +10,7 @@ pub struct Tool {
     pub hint: &'static str,
 }
 
-pub const TOOLS: [Tool; 7] = [
+pub const TOOLS: [Tool; 8] = [
     Tool { icon: '\u{E8D6}', label: "MP4 to MP3", hint: "MP4 to MP3: pull the audio out of a video" },
     Tool { icon: '\u{E73F}', label: "Shrink image", hint: "Shrink image: make a picture's file smaller" },
     Tool { icon: '\u{E714}', label: "Make a GIF", hint: "Make a GIF from a video or a picture" },
@@ -18,10 +18,10 @@ pub const TOOLS: [Tool; 7] = [
     Tool { icon: '\u{E916}', label: "Timer", hint: "Timer: the countdown shows in the island" },
     Tool { icon: '\u{ED14}', label: "QR code", hint: "QR code: turn a link into a code your phone can scan" },
     Tool { icon: '\u{E8C7}', label: "Currency", hint: "Currency converter with your favorite currencies" },
+    Tool { icon: '\u{E70B}', label: "Notes", hint: "Notes: a notepad that saves itself" },
 ];
 
 const TIMER_PRESETS: [u32; 8] = [1, 3, 5, 10, 15, 25, 45, 60];
-const IC_NOTES: char = '\u{E70B}';
 const IC_DEVICES: char = '\u{E772}';
 
 pub enum Edit {
@@ -202,7 +202,7 @@ impl App {
         match h {
             Hit::Dot(i) => self.page.set(i as f32, 0.86),
             Hit::Quote => self.next_quote(),
-            Hit::NotesCard => self.open_tool_view(View::Notes),
+            Hit::Markets => markets::refresh(true, self.hwnd.0 as isize, WM_APP_MARKETS, self.markets.clone()),
             Hit::DevicesCard => sys::launch("ms-settings:bluetooth"),
             Hit::Tool(i) => match i {
                 0 | 1 | 2 => {
@@ -212,7 +212,8 @@ impl App {
                 3 => self.open_tool_view(View::Picker),
                 4 => self.open_tool_view(View::Timer),
                 5 => self.open_tool_view(View::Qr),
-                _ => self.open_currency(),
+                6 => self.open_currency(),
+                _ => self.open_tool_view(View::Notes),
             },
             Hit::NotesBox => self.focus_on(Field::Notes),
             Hit::NotesCopy => {
@@ -322,7 +323,14 @@ impl App {
     pub fn tools_label(&self) -> Option<String> {
         Some(match self.hover {
             Hit::Quote => "From greatquotes.org  ·  click for another".into(),
-            Hit::NotesCard => "Notes".into(),
+            Hit::Markets => {
+                let age = self.board.fetched.map(|t| t.elapsed().as_secs() / 60);
+                match age {
+                    Some(0) => "Yahoo Finance  ·  stocks delayed ~15 min  ·  updated just now".into(),
+                    Some(m) => format!("Yahoo Finance  ·  stocks delayed ~15 min  ·  updated {} min ago  ·  click to refresh", m),
+                    None => "Yahoo Finance  ·  loading prices…".into(),
+                }
+            }
             Hit::DevicesCard => "Device batteries  ·  open Bluetooth settings".into(),
             Hit::Tool(i) => TOOLS[i].hint.into(),
             Hit::Dot(0) => "Home".into(),
@@ -401,7 +409,7 @@ impl App {
         let th = 130.0;
         let devs = self.devs.clone();
         let has_devs = !devs.is_empty();
-        let (qw, nw) = if has_devs { (318.0, 172.0) } else { (458.0, 220.0) };
+        let (qw, nw) = if has_devs { (276.0, 214.0) } else { (468.0, 210.0) };
         let qr = R::new(ox + PAD, y1, qw, th);
         let nr = R::new(qr.x + qr.w + 10.0, y1, nw, th);
         let dr = R::new(nr.x + nr.w + 10.0, y1, ox + PANEL_W - PAD - (nr.x + nr.w + 10.0), th);
@@ -415,8 +423,8 @@ impl App {
         if let Some((text, author)) = self.quote() {
             let area = R::new(qr.x + 18.0, qr.y + 34.0, qr.w - 36.0, qr.h - 62.0);
             let mut size = 15.0;
-            while size > 11.0 && self.measure(&text, area.w, size, 600) > area.h {
-                size -= 1.0;
+            while size > 10.5 && self.measure(&text, area.w, size, 600) > area.h {
+                size -= 0.5;
             }
             self.wrapped(&text, area, size, 600, WHITE, false);
             self.text(&format!("— {}", author), R::new(qr.x + 18.0, qr.y + qr.h - 28.0, qr.w - 36.0, 18.0), 11.5, 500, WHITE.a(0.65), 0);
@@ -424,15 +432,36 @@ impl App {
             self.text("No quotes yet", R::new(qr.x, qr.y, qr.w, qr.h), 13.0, 500, WHITE.a(0.5), 1);
         }
 
-        // notes card
-        self.tile(nr, 22.0, tb, hot, Hit::NotesCard);
-        self.hit(nr, Hit::NotesCard);
-        self.icon(IC_NOTES, nr.x + 22.0, nr.y + 22.0, 14.0, WHITE);
-        self.text("Notes", R::new(nr.x + 38.0, nr.y + 12.0, nr.w - 50.0, 20.0), 13.0, 650, WHITE, 0);
-        let preview = if self.notes.trim().is_empty() { "Click to write something".to_string() } else { self.notes.clone() };
-        let dim = if self.notes.trim().is_empty() { 0.5 } else { 0.85 };
-        let pv: String = preview.chars().take(400).collect();
-        self.wrapped(&pv, R::new(nr.x + 14.0, nr.y + 40.0, nr.w - 28.0, nr.h - 52.0), 11.5, 400, WHITE.a(dim), false);
+        // markets card
+        self.tile(nr, 22.0, tb, hot, Hit::Markets);
+        self.hit(nr, Hit::Markets);
+        self.icon('\u{E9D2}', nr.x + 22.0, nr.y + 22.0, 13.0, WHITE);
+        self.text("Markets", R::new(nr.x + 38.0, nr.y + 12.0, nr.w - 50.0, 20.0), 13.0, 650, WHITE, 0);
+        let board = self.board.clone();
+        for (i, t) in markets::TICKERS.iter().enumerate() {
+            let y = nr.y + 40.0 + i as f32 * 21.0;
+            self.text(t.name, R::new(nr.x + 14.0, y, 84.0, 18.0), 11.5, 600, WHITE.a(0.85), 0);
+            match board.prices[i] {
+                Some(p) => {
+                    let ch = p.change_pct();
+                    let up = ch >= 0.0;
+                    let col = if p.prev <= 0.0 {
+                        WHITE.a(0.5)
+                    } else if up {
+                        Col::hex(0x4CD964, 1.0)
+                    } else {
+                        Col::hex(0xFF6B6B, 1.0)
+                    };
+                    self.text(&format!("${}", currency::money_2(p.price)), R::new(nr.x + 96.0, y, 60.0, 18.0), 11.5, 600, WHITE, 2);
+                    let pct = if p.prev > 0.0 { format!("{}{:.2}%", if up { "+" } else { "" }, ch) } else { "–".into() };
+                    self.text(&pct, R::new(nr.x + 156.0, y, nr.w - 166.0, 18.0), 11.0, 650, col, 2);
+                }
+                None => {
+                    let s = if board.busy || board.fetched.is_none() { "…" } else { "n/a" };
+                    self.text(s, R::new(nr.x + 96.0, y, nr.w - 106.0, 18.0), 11.5, 500, WHITE.a(0.5), 2);
+                }
+            }
+        }
 
         // device batteries (only devices that report one)
         if has_devs {

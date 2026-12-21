@@ -8,6 +8,7 @@
 mod battery;
 mod cal;
 mod currency;
+mod markets;
 mod media;
 mod pages;
 mod quotes;
@@ -59,6 +60,7 @@ const WM_APP_BATT: u32 = WM_APP + 4;
 const WM_APP_JOB: u32 = WM_APP + 5;
 const WM_APP_PICK: u32 = WM_APP + 6;
 const WM_APP_RATES: u32 = WM_APP + 7;
+const WM_APP_MARKETS: u32 = WM_APP + 8;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const ID_SHOW: usize = 13;
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -164,7 +166,6 @@ enum Hit {
     TodoClearDone,
     Dot(u8),
     Quote,
-    NotesCard,
     DevicesCard,
     Tool(usize),
     NotesBox,
@@ -194,6 +195,7 @@ enum Hit {
     CurClose,
     CurSearchBox,
     CurLink,
+    Markets,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -389,6 +391,8 @@ struct App {
     cur_pick: Option<bool>,
     cur_search: String,
     cur_scroll: usize,
+    markets: Arc<Mutex<markets::Board>>,
+    board: markets::Board,
     hide_mode: bool,
     user_hidden: bool,
     stashed: bool,
@@ -533,6 +537,8 @@ fn main() {
             cur_pick: None,
             cur_search: String::new(),
             cur_scroll: 0,
+            markets: Arc::new(Mutex::new(markets::Board::default())),
+            board: markets::Board::default(),
             hide_mode: sys::setting("hide").as_deref() == Some("1"),
             stashed: sys::setting("hide").as_deref() == Some("1"),
             drag_from: None,
@@ -810,6 +816,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 a.render();
                 LRESULT(0)
             }
+            WM_APP_MARKETS => {
+                if let Ok(g) = a.markets.lock() {
+                    a.board = g.clone();
+                }
+                if a.exp.p > 0.5 {
+                    a.render();
+                }
+                LRESULT(0)
+            }
             WM_APP_RATES => {
                 if let Ok(g) = a.rates.lock() {
                     a.cur_rates = g.clone();
@@ -899,6 +914,8 @@ impl App {
     fn set_expanded(&mut self, on: bool) {
         if on && self.exp.target < 0.5 && self.exp.p < 0.3 {
             self.next_quote();
+            // prices are only fetched while you look at the island, at most every 5 minutes
+            markets::refresh(false, self.hwnd.0 as isize, WM_APP_MARKETS, self.markets.clone());
         }
         if on {
             self.exp.set(1.0, 0.72);

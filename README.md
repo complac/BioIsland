@@ -16,6 +16,7 @@ A tiny native app that puts an iOS-style island at the top center of your main s
 - **Tray icon:** BioIsland sits in the system tray (click the ^ arrow by the clock if it's tucked away). Left-click it to hide or show the island, and right-click it for the menu.
 - **Two pages:** scroll down or click the dots in the bottom-right corner to switch from Home to **Tools**.
 - **Quote:** a quote from [greatquotes.org](https://greatquotes.org). BioIsland reads the list from the site's `script.js` at startup (with a built-in copy for when you're offline). Each time the island opens you get a new one, and clicking the card shows another.
+- **Markets:** gold (price per gram of 21k gold, in US dollars), NVIDIA, Apple and Google, each with its percent change since the previous close. Prices come from Yahoo Finance (stocks are delayed about 15 minutes) and are only fetched while the island is open, at most every 5 minutes. Click the card to refresh.
 - **Notes:** a notepad that saves itself to `%APPDATA%\BioIsland\notes.txt`. "Open in Notepad" opens the same file.
 - **Devices:** battery levels for wireless devices that report one to Windows (most Bluetooth mice, keyboards, headphones and controllers). The card only appears when at least one device reports a battery. Devices on their own USB receiver usually don't share their battery with Windows.
 - **Tools:**
