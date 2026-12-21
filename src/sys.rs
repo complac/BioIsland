@@ -10,7 +10,8 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::GetSystemTimes;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use std::os::windows::ffi::OsStrExt;
+use windows::Win32::UI::Shell::{SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn ft(f: FILETIME) -> u64 {
@@ -154,26 +155,136 @@ pub fn parse_hex(s: &str) -> Option<u32> {
     u32::from_str_radix(&s, 16).ok()
 }
 
-pub fn notes_path() -> Option<std::path::PathBuf> {
+/// One note of the Notes tool. Each note is a text file in %APPDATA%\BioIsland\notes.
+#[derive(Clone)]
+pub struct Note {
+    pub id: String,
+    pub text: String,
+    /// seconds since 1970
+    pub modified: u64,
+}
+
+impl Note {
+    pub fn title(&self) -> String {
+        let t = self.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("New note");
+        t.chars().take(60).collect()
+    }
+    pub fn preview(&self) -> String {
+        let mut lines = self.text.lines().map(str::trim).filter(|l| !l.is_empty());
+        lines.next();
+        lines.next().unwrap_or("No more text").chars().take(80).collect()
+    }
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn notes_dir() -> Option<std::path::PathBuf> {
     let mut p = settings_path()?;
-    p.push("notes.txt");
+    p.push("notes");
+    let _ = std::fs::create_dir_all(&p);
     Some(p)
 }
 
-pub fn load_notes() -> String {
-    notes_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.replace("\r\n", "\n")).unwrap_or_default()
+pub fn note_path(id: &str) -> Option<std::path::PathBuf> {
+    Some(notes_dir()?.join(format!("{}.txt", id)))
 }
 
-pub fn save_notes(text: &str) {
-    if let Some(p) = notes_path() {
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+pub fn new_note_id() -> String {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    format!("{}", ms)
+}
+
+/// All notes, newest first. The old single notepad (notes.txt) becomes the first note.
+pub fn load_all_notes() -> Vec<Note> {
+    let Some(dir) = notes_dir() else { return Vec::new() };
+    if let Some(old) = settings_path().map(|p| p.join("notes.txt")) {
+        if old.exists() {
+            let keep = std::fs::read_to_string(&old).map(|t| !t.trim().is_empty()).unwrap_or(false);
+            if keep {
+                let _ = std::fs::rename(&old, dir.join(format!("{}.txt", new_note_id())));
+            } else {
+                let _ = std::fs::remove_file(&old);
+            }
         }
-        // CRLF so Notepad on older Windows shows the line breaks
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, text.replace('\n', "\r\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
+    }
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map_or(true, |x| x != "txt") {
+                continue;
+            }
+            let Some(id) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else { continue };
+            let text = std::fs::read_to_string(&p).unwrap_or_default().replace("\r\n", "\n");
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            out.push(Note { id, text, modified });
         }
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+pub fn save_note(n: &Note) {
+    let Some(p) = note_path(&n.id) else { return };
+    // CRLF so Notepad on older Windows shows the line breaks
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, n.text.replace('\n', "\r\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+/// Deleted notes go to the Recycle Bin, so a mistake can be undone.
+pub fn delete_note(id: &str) {
+    let Some(p) = note_path(id) else { return };
+    if !p.exists() {
+        return;
+    }
+    let from: Vec<u16> = p.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    unsafe {
+        if SHFileOperationW(&mut op) != 0 {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// "14:05" for today, "Dec 21" this year, "Dec 21, 2025" before.
+pub fn when(secs: u64) -> String {
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let to_local = |secs: u64| -> SYSTEMTIME {
+        let t = (secs + 11_644_473_600) * 10_000_000;
+        let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+        let mut utc = SYSTEMTIME::default();
+        let mut loc = SYSTEMTIME::default();
+        unsafe {
+            let _ = FileTimeToSystemTime(&f, &mut utc);
+            let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc);
+        }
+        loc
+    };
+    let t = to_local(secs);
+    let n = to_local(unix_now());
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let m = M[(t.wMonth.clamp(1, 12) - 1) as usize];
+    if (t.wYear, t.wMonth, t.wDay) == (n.wYear, n.wMonth, n.wDay) {
+        format!("{:02}:{:02}", t.wHour, t.wMinute)
+    } else if t.wYear == n.wYear {
+        format!("{} {}", m, t.wDay)
+    } else {
+        format!("{} {}, {}", m, t.wDay, t.wYear)
     }
 }
 

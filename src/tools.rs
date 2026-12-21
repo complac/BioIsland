@@ -288,7 +288,7 @@ fn unique_path(input: &Path, suffix: &str, ext: &str) -> PathBuf {
     p
 }
 
-unsafe fn pick_file(name: &str, pattern: &str) -> Option<PathBuf> {
+pub(crate) unsafe fn pick_file(name: &str, pattern: &str) -> Option<PathBuf> {
     let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
     let n = HSTRING::from(name);
     let p = HSTRING::from(pattern);

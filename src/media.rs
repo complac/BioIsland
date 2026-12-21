@@ -261,3 +261,80 @@ fn pretty_app(id: &str) -> String {
         c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
     }
 }
+
+/// The main color of a cover, made bright enough to read on the dark island.
+/// Gray or black-and-white covers give None so the normal accent stays.
+pub fn art_color(px: &[u8]) -> Option<u32> {
+    // 24 hue buckets, weighted by how colorful and bright each pixel is
+    let mut score = [0f32; 24];
+    let mut sum = [[0f32; 3]; 24];
+    let mut total = 0f32;
+    for c in px.chunks_exact(4) {
+        let (b, g, r) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        total += 1.0;
+        if max < 0.12 || d < 0.08 {
+            continue;
+        }
+        let s = d / max;
+        if s < 0.22 {
+            continue;
+        }
+        let h = if max == r {
+            ((g - b) / d).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        } * 60.0;
+        let i = ((h / 15.0) as usize).min(23);
+        let w = s * s * (0.35 + max);
+        score[i] += w;
+        sum[i][0] += r * w;
+        sum[i][1] += g * w;
+        sum[i][2] += b * w;
+    }
+    // neighbouring buckets count a little so a hue split across two still wins
+    let best = (0..24)
+        .max_by(|&a, &b| {
+            let sa = score[a] + 0.5 * (score[(a + 23) % 24] + score[(a + 1) % 24]);
+            let sb = score[b] + 0.5 * (score[(b + 23) % 24] + score[(b + 1) % 24]);
+            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(0);
+    if total == 0.0 || score[best] / total < 0.015 {
+        return None;
+    }
+    let w = score[best];
+    let (r, g, b) = (sum[best][0] / w, sum[best][1] / w, sum[best][2] / w);
+    // to HSV, then keep it vivid and light enough for the dark background
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    let s = (if max > 0.0 { d / max } else { 0.0 }).clamp(0.45, 0.85);
+    let v = max.clamp(0.78, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let to = |f: f32| (((f + m) * 255.0).round() as u32).min(255);
+    Some((to(r1) << 16) | (to(g1) << 8) | to(b1))
+}

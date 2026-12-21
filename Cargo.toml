@@ -1,6 +1,6 @@
 [package]
 name = "bioisland"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 build = "build.rs"
 
@@ -22,6 +22,10 @@ features = [
   "Foundation_Collections",
   "Media_Control",
   "Storage_Streams",
+  "Media_Ocr",
+  "Graphics_Imaging",
+  "Security_Cryptography",
+  "Globalization",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Direct2D",
@@ -39,6 +43,7 @@ features = [
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_Time",
   "Win32_System_Shutdown",
   "Win32_Security",
   "Win32_System_Performance",

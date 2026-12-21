@@ -13,7 +13,12 @@ mod media;
 mod pages;
 mod quotes;
 mod sys;
+mod snip;
 mod tools;
+mod json;
+mod net;
+mod wallet;
+mod weather;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -61,6 +66,9 @@ const WM_APP_JOB: u32 = WM_APP + 5;
 const WM_APP_PICK: u32 = WM_APP + 6;
 const WM_APP_RATES: u32 = WM_APP + 7;
 const WM_APP_MARKETS: u32 = WM_APP + 8;
+const WM_APP_SHOT: u32 = WM_APP + 9;
+const WM_APP_WX: u32 = WM_APP + 10;
+const WM_APP_WALLET: u32 = WM_APP + 11;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const ID_SHOW: usize = 13;
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -71,6 +79,11 @@ const T_COLLAPSE: usize = 3;
 const ID_STARTUP: usize = 10;
 const ID_QUIT: usize = 11;
 const ID_HIDE: usize = 12;
+const ID_SHOT: usize = 14;
+const ID_EDIT: usize = 15;
+const ID_NOCAP: usize = 16;
+const ID_SONGCOL: usize = 17;
+const ID_RESETPOS: usize = 18;
 /// Width of the invisible grab strip at the top of the screen in hide mode.
 const STRIP_W: f32 = 280.0;
 /// How far (DIPs) you have to pull down before the island drops in.
@@ -99,7 +112,7 @@ struct Btn {
 }
 const BUTTONS: [Btn; 8] = [
     Btn { icon: '\u{E73A}', label: "To-do list" },
-    Btn { icon: '\u{E7A8}', label: "Screen snip" },
+    Btn { icon: '\u{E7A8}', label: "Screenshot  ·  Ctrl+PrtScn" },
     Btn { icon: '\u{E790}', label: "Accent color" },
     Btn { icon: '\u{E8EF}', label: "Calculator" },
     Btn { icon: '\u{EC50}', label: "File Explorer" },
@@ -122,6 +135,45 @@ enum View {
     Picker,
     Convert,
     Currency,
+    Shot,
+    Weather,
+    Wallet,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Row {
+    Home,
+    Tools,
+}
+
+/// A button being held and dragged to a new spot.
+#[derive(Clone, Copy)]
+struct Drag {
+    row: Row,
+    item: usize,
+    /// where in the button the pointer grabbed it
+    grab: f32,
+    x: f32,
+    x0: f32,
+    stride: f32,
+}
+
+/// Saved order, with unknown entries dropped and new buttons added at the end.
+fn load_order(key: &str, n: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = Vec::new();
+    for p in sys::setting(key).unwrap_or_default().split(',') {
+        if let Ok(i) = p.trim().parse::<usize>() {
+            if i < n && !v.contains(&i) {
+                v.push(i);
+            }
+        }
+    }
+    for i in 0..n {
+        if !v.contains(&i) {
+            v.push(i);
+        }
+    }
+    v
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -133,6 +185,8 @@ enum Field {
     Qr,
     Amount,
     CurSearch,
+    City,
+    Wallet,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -171,6 +225,9 @@ enum Hit {
     NotesBox,
     NotesCopy,
     NotesOpen,
+    NoteNew,
+    NoteDel,
+    NoteItem(usize),
     TimerPreset(usize),
     TimerMinus,
     TimerPlus,
@@ -196,6 +253,19 @@ enum Hit {
     CurSearchBox,
     CurLink,
     Markets,
+    ShotArea,
+    ShotFull,
+    ShotEdit,
+    ShotFolder,
+    WeatherCard,
+    WxBox,
+    WxGo,
+    WxResult(usize),
+    WxUnits,
+    WxChange,
+    WalletBox,
+    WalletGo,
+    WalletPaste,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -310,6 +380,11 @@ struct App {
     hwnd: HWND,
     scale: f32,
     mon: RECT,
+    /// where the user dragged the island: top-center point in screen pixels (None = top center)
+    pos: Option<(i32, i32)>,
+    /// pressed on the island's background: (cursor, anchor) at the press
+    isl_press: Option<(POINT, (i32, i32))>,
+    isl_drag: bool,
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
     rt: Option<ID2D1DCRenderTarget>,
@@ -364,7 +439,9 @@ struct App {
     quotes: Arc<Mutex<Vec<quotes::Quote>>>,
     q_order: Vec<usize>,
     q_pos: usize,
-    notes: String,
+    notes: Vec<sys::Note>,
+    note_sel: usize,
+    note_scroll: usize,
     notes_dirty: bool,
     timer_total: u32,
     timer_left: f32,
@@ -392,8 +469,30 @@ struct App {
     cur_search: String,
     cur_scroll: usize,
     markets: Arc<Mutex<markets::Board>>,
+    wx_st: Arc<Mutex<weather::State>>,
+    wx: weather::State,
+    wx_query: String,
+    wal_st: Arc<Mutex<wallet::State>>,
+    wal: wallet::State,
+    wal_addr: String,
     board: markets::Board,
     hide_mode: bool,
+    /// the user's arrangement of the home buttons and tools (hold and drag to change)
+    btn_order: Vec<usize>,
+    tool_order: Vec<usize>,
+    press: Option<(Hit, f32, f32)>,
+    drag: Option<Drag>,
+    /// a screenshot is being taken: keep the island out of the picture
+    shooting: bool,
+    /// keep the island out of screen shares and recordings
+    no_capture: bool,
+    /// take the accent from the cover of the song that's playing
+    song_color: bool,
+    song_acc: Option<u32>,
+    song_art_ver: u32,
+    acc_shown: u32,
+    acc_from: Col,
+    acc_change: Option<Instant>,
     user_hidden: bool,
     stashed: bool,
     drag_from: Option<i32>,
@@ -459,6 +558,12 @@ fn main() {
             hwnd,
             scale: 1.0,
             mon: RECT::default(),
+            pos: sys::setting("pos").and_then(|v| {
+                let (a, b) = v.split_once(',')?;
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            }),
+            isl_press: None,
+            isl_drag: false,
             d2d,
             dw,
             rt: None,
@@ -508,7 +613,9 @@ fn main() {
             quotes: Arc::new(Mutex::new(quotes::initial())),
             q_order: Vec::new(),
             q_pos: 0,
-            notes: sys::load_notes(),
+            notes: sys::load_all_notes(),
+            note_sel: 0,
+            note_scroll: 0,
             notes_dirty: false,
             timer_total: 300,
             timer_left: 300.0,
@@ -538,8 +645,26 @@ fn main() {
             cur_search: String::new(),
             cur_scroll: 0,
             markets: Arc::new(Mutex::new(markets::Board::default())),
+            wx_st: Arc::new(Mutex::new(weather::load())),
+            wx: weather::load(),
+            wx_query: String::new(),
+            wal_st: Arc::new(Mutex::new(wallet::State::default())),
+            wal: wallet::State::default(),
+            wal_addr: String::new(),
             board: markets::Board::default(),
             hide_mode: sys::setting("hide").as_deref() == Some("1"),
+            shooting: false,
+            btn_order: load_order("btn_order", BUTTONS.len()),
+            tool_order: load_order("tool_order", pages::TOOLS.len()),
+            press: None,
+            drag: None,
+            no_capture: sys::setting("nocapture").as_deref() == Some("1"),
+            song_color: sys::setting("songcolor").as_deref() != Some("0"),
+            song_acc: None,
+            song_art_ver: u32::MAX,
+            acc_shown: 0,
+            acc_from: WHITE,
+            acc_change: None,
             stashed: sys::setting("hide").as_deref() == Some("1"),
             drag_from: None,
             user_hidden: false,
@@ -570,6 +695,10 @@ fn main() {
         a.add_tray();
         // global F9 to hide / show; fails quietly if another app already owns F9
         let _ = RegisterHotKey(Some(hwnd), 1, MOD_NOREPEAT, VK_F9.0 as u32);
+        // Ctrl+PrtScn: screenshot an area from anywhere
+        let _ = RegisterHotKey(Some(hwnd), 2, MOD_CONTROL | MOD_NOREPEAT, VK_SNAPSHOT.0 as u32);
+        a.apply_no_capture();
+        a.acc_shown = a.accent_rgb();
         SetTimer(Some(hwnd), T_TICK, 1000, None);
         a.render();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -617,7 +746,7 @@ fn now_local() -> (i32, u32, u32, u32) {
     (st.wYear as i32, st.wMonth as u32, st.wDay as u32, st.wDayOfWeek as u32)
 }
 
-fn pick_icon_font(dw: &IDWriteFactory) -> HSTRING {
+pub(crate) fn pick_icon_font(dw: &IDWriteFactory) -> HSTRING {
     unsafe {
         let mut coll = None;
         if dw.GetSystemFontCollection(&mut coll, false).is_ok() {
@@ -660,6 +789,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_HOTKEY if wp.0 == 2 => {
+                a.start_shot(snip::Mode::Area);
+                LRESULT(0)
+            }
+            WM_APP_SHOT => {
+                a.shooting = false;
+                let hide = (a.user_hidden && !a.slide.moving()) || sys::fullscreen_app_active(a.hwnd);
+                a.apply_hidden(hide);
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 a.toggle_user_hidden();
                 LRESULT(0)
@@ -669,6 +808,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     WM_LBUTTONUP => a.toggle_user_hidden(),
                     WM_RBUTTONUP | WM_CONTEXTMENU => a.context_menu(),
                     _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN if !a.stashed => {
+                let (x, y) = a.pt(lp);
+                let h = a.hit_at(x, y);
+                if matches!(h, Hit::Button(_) | Hit::Tool(_)) {
+                    a.press = Some((h, x, y));
+                    SetCapture(hwnd);
+                } else if h == Hit::None {
+                    // empty spot: hold and drag to move the island
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    a.isl_press = Some((pt, a.anchor()));
+                    SetCapture(hwnd);
                 }
                 LRESULT(0)
             }
@@ -695,6 +849,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_CAPTURECHANGED => {
                 a.drag_from = None;
+                a.end_drag();
+                a.island_drag_end();
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -710,6 +866,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 a.hovering = true;
                 let _ = KillTimer(Some(hwnd), T_COLLAPSE);
+                if a.isl_press.is_some() {
+                    a.island_drag_move();
+                    return LRESULT(0);
+                }
+                if a.press.is_some() || a.drag.is_some() {
+                    let (x, y) = a.pt(lp);
+                    a.drag_move(x, y);
+                    return LRESULT(0);
+                }
                 if a.exp.target < 1.0 {
                     a.set_expanded(true);
                 }
@@ -734,9 +899,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let (x, y) = a.pt(lp);
-                let h = a.hit_at(x, y);
-                a.click(h);
+                let was_drag = a.drag.is_some() || a.isl_drag;
+                a.island_drag_end();
+                a.press = None;
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                a.end_drag();
+                if !was_drag {
+                    let (x, y) = a.pt(lp);
+                    let h = a.hit_at(x, y);
+                    a.click(h);
+                }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -753,6 +927,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     View::Month => a.click(if step < 0 { Hit::Prev } else { Hit::Next }),
                     View::Year => a.click(if step < 0 { Hit::Prev } else { Hit::Next }),
+                    View::Notes => {
+                        let max = a.notes.len().saturating_sub(4);
+                        a.note_scroll = (a.note_scroll as i32 + step).clamp(0, max as i32) as usize;
+                        a.render();
+                    }
                     View::Todo => {
                         let max = a.todos.len().saturating_sub(10).div_ceil(5);
                         a.todo_scroll = (a.todo_scroll as i32 + step).clamp(0, max as i32) as usize;
@@ -816,6 +995,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 a.render();
                 LRESULT(0)
             }
+            WM_APP_WX => {
+                if let Ok(g) = a.wx_st.lock() {
+                    a.wx = g.clone();
+                }
+                if a.exp.p > 0.5 {
+                    a.render();
+                }
+                LRESULT(0)
+            }
+            WM_APP_WALLET => {
+                if let Ok(g) = a.wal_st.lock() {
+                    a.wal = g.clone();
+                }
+                if a.exp.p > 0.5 {
+                    a.render();
+                }
+                LRESULT(0)
+            }
             WM_APP_MARKETS => {
                 if let Ok(g) = a.markets.lock() {
                     a.board = g.clone();
@@ -863,9 +1060,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_DESTROY => {
                 a.remove_tray();
                 tools::stop_pick();
-                if a.notes_dirty {
-                    sys::save_notes(&a.notes);
-                }
+                a.save_note();
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -892,7 +1087,10 @@ impl App {
 
     fn update_monitor(&mut self) {
         unsafe {
-            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mon = match self.pos {
+                Some((x, y)) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+                None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+            };
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(mon, &mut mi);
             self.mon = mi.rcMonitor;
@@ -916,6 +1114,9 @@ impl App {
             self.next_quote();
             // prices are only fetched while you look at the island, at most every 5 minutes
             markets::refresh(false, self.hwnd.0 as isize, WM_APP_MARKETS, self.markets.clone());
+            if self.wx.place.is_some() && self.wx.fetched.map_or(true, |t| t.elapsed().as_secs() > 15 * 60) {
+                weather::fetch(self.hwnd.0 as isize, WM_APP_WX, self.wx_st.clone());
+            }
         }
         if on {
             self.exp.set(1.0, 0.72);
@@ -943,6 +1144,7 @@ impl App {
             || (self.hov_t < 1.0 && self.hover != Hit::None)
             || (self.hov_pt > 0.0 && self.hov_prev != Hit::None)
             || (self.media_t - self.media_target()).abs() > 0.0
+            || self.acc_fading()
     }
 
     /// The media card stays highlighted while the cursor is on any of its controls.
@@ -1067,7 +1269,9 @@ impl App {
         self.sample_stats();
         self.tools_tick();
         let fs = (self.user_hidden && !self.slide.moving()) || sys::fullscreen_app_active(self.hwnd);
-        self.apply_hidden(fs);
+        if !self.shooting {
+            self.apply_hidden(fs);
+        }
         if !self.hidden {
             unsafe {
                 let _ = SetWindowPos(
@@ -1126,6 +1330,11 @@ impl App {
         if let Ok(g) = self.media.lock() {
             self.mi = g.clone();
         }
+        if self.mi.art_ver != self.song_art_ver {
+            self.song_art_ver = self.mi.art_ver;
+            self.song_acc = self.mi.art.as_ref().and_then(|px| media::art_color(px));
+        }
+        self.retarget_acc();
         let target = if self.mi.has { PILL_W_MEDIA } else { PILL_W_IDLE } / 100.0;
         if (self.pw.target - target).abs() > 0.001 {
             self.pw.set(target, 0.8);
@@ -1171,7 +1380,7 @@ impl App {
             Hit::StatsTile => sys::launch("taskmgr.exe"),
             Hit::Button(i) => match i {
                 0 => self.go(View::Todo),
-                1 => sys::launch("ms-screenclip:"),
+                1 => self.go(View::Shot),
                 2 => {
                     self.hex = format!("{:06X}", self.accent);
                     self.go(View::Color);
@@ -1286,7 +1495,12 @@ impl App {
         self.accent = c & 0xFFFFFF;
         self.hex = format!("{:06X}", self.accent);
         sys::save_accent(self.accent);
-        self.toast(&format!("Accent set to #{:06X}", self.accent));
+        self.retarget_acc();
+        if self.accent_rgb() != self.accent {
+            self.toast("Saved. The song's cover color shows while music plays (right-click to turn off)");
+        } else {
+            self.toast(&format!("Accent set to #{:06X}", self.accent));
+        }
     }
 
     fn focus_on(&mut self, f: Field) {
@@ -1317,7 +1531,7 @@ impl App {
     }
 
     fn on_char(&mut self, c: u32) {
-        if matches!(self.focus, Field::Notes | Field::Qr) {
+        if matches!(self.focus, Field::Notes | Field::Qr | Field::City | Field::Wallet) {
             self.tools_char(c);
             return;
         }
@@ -1433,6 +1647,142 @@ impl App {
         }
     }
 
+    /// Where a dragged button is drawn, or None if `item` isn't being dragged.
+    pub fn drag_x(&mut self, row: Row, item: usize, x0: f32, stride: f32, n: usize) -> Option<f32> {
+        let d = self.drag.as_mut()?;
+        if d.row != row {
+            return None;
+        }
+        d.x0 = x0;
+        d.stride = stride;
+        if d.item != item {
+            return None;
+        }
+        Some((d.x - d.grab).clamp(x0, x0 + (n as f32 - 1.0) * stride))
+    }
+
+    fn drag_move(&mut self, x: f32, y: f32) {
+        if let Some((h, px, py)) = self.press {
+            if (x - px).abs() > 6.0 || (y - py).abs() > 6.0 {
+                // turned into a drag: remember where in the button it was grabbed
+                let r = self.hits.iter().find(|(_, hh)| *hh == h).map(|(r, _)| *r);
+                let (row, item) = match h {
+                    Hit::Tool(i) => (Row::Tools, i),
+                    Hit::Button(i) => (Row::Home, i),
+                    _ => return,
+                };
+                let grab = r.map_or(0.0, |r| px - r.x);
+                self.press = None;
+                self.drag = Some(Drag { row, item, grab, x, x0: 0.0, stride: 0.0 });
+                self.set_hover(Hit::None);
+            }
+        }
+        let Some(d) = self.drag.as_mut() else { return };
+        d.x = x;
+        if d.stride > 0.0 {
+            let d = *d;
+            let order = if d.row == Row::Home { &mut self.btn_order } else { &mut self.tool_order };
+            let n = order.len();
+            let slot = (((x - d.grab - d.x0) / d.stride) + 0.5).floor().clamp(0.0, n as f32 - 1.0) as usize;
+            if let Some(cur) = order.iter().position(|&i| i == d.item) {
+                if cur != slot {
+                    let it = order.remove(cur);
+                    order.insert(slot, it);
+                }
+            }
+        }
+        self.render();
+    }
+
+    fn end_drag(&mut self) {
+        self.press = None;
+        if let Some(d) = self.drag.take() {
+            let (key, order) = if d.row == Row::Home { ("btn_order", &self.btn_order) } else { ("tool_order", &self.tool_order) };
+            let s: Vec<String> = order.iter().map(|i| i.to_string()).collect();
+            sys::set_setting(key, &s.join(","));
+            self.render();
+        }
+    }
+
+    /// Top-center point of the island in screen pixels.
+    fn anchor(&self) -> (i32, i32) {
+        self.pos.unwrap_or(((self.mon.left + self.mon.right) / 2, self.mon.top))
+    }
+
+    /// Drag the island by its background; returns true while it's being moved.
+    fn island_drag_move(&mut self) -> bool {
+        let Some((p0, a0)) = self.isl_press else { return false };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (dx, dy) = (pt.x - p0.x, pt.y - p0.y);
+        if !self.isl_drag && dx.abs().max(dy.abs()) < 6 {
+            return false;
+        }
+        self.isl_drag = true;
+        let mut np = (a0.0 + dx, a0.1 + dy);
+        // snap back to the exact top center when dropped close to it
+        let (old_mon, old_scale) = (self.mon, self.scale);
+        self.pos = Some(np);
+        self.update_monitor();
+        let mid = (self.mon.left + self.mon.right) / 2;
+        if (np.0 - mid).abs() < 24 && (np.1 - self.mon.top).abs() < 24 {
+            np = (mid, self.mon.top);
+            self.pos = Some(np);
+        }
+        if self.mon != old_mon || (self.scale - old_scale).abs() > 0.001 {
+            self.fmts.clear();
+        }
+        self.render();
+        true
+    }
+
+    fn island_drag_end(&mut self) -> bool {
+        let was = self.isl_drag;
+        self.isl_press = None;
+        self.isl_drag = false;
+        if was {
+            if let Some((x, y)) = self.pos {
+                let mid = (self.mon.left + self.mon.right) / 2;
+                if x == mid && y == self.mon.top {
+                    self.pos = None;
+                    sys::set_setting("pos", "");
+                } else {
+                    sys::set_setting("pos", &format!("{},{}", x, y));
+                }
+            }
+        }
+        was
+    }
+
+    /// Take a screenshot with the island out of the way.
+    pub fn start_shot(&mut self, mode: snip::Mode) {
+        self.shooting = true;
+        self.apply_hidden(true);
+        snip::capture(mode, self.hwnd.0 as isize, WM_APP_SHOT, self.accent_rgb());
+    }
+
+    /// The accent as 0xRRGGBB, for windows that draw it themselves.
+    pub fn accent_rgb(&self) -> u32 {
+        match self.song_acc {
+            Some(c) if self.song_color && self.mi.has => c,
+            _ => self.accent,
+        }
+    }
+
+    /// Screen shares and recorders (OBS, Teams, Zoom, Discord) skip the island while
+    /// this is on; you still see it. Needs Windows 10 version 2004 or newer.
+    fn apply_no_capture(&mut self) {
+        snip::NO_CAPTURE.store(self.no_capture, Ordering::Relaxed);
+        unsafe {
+            let ok = SetWindowDisplayAffinity(self.hwnd, if self.no_capture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }).is_ok();
+            if self.no_capture && !ok {
+                self.toast("This version of Windows can't hide BioIsland from recordings");
+            }
+        }
+    }
+
     fn tray_data(&self) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -1504,7 +1854,7 @@ impl App {
                 self.rt = None;
                 return;
             }
-            let x = self.mon.left + ((self.mon.right - self.mon.left) - pxw) / 2;
+            let x = (self.anchor().0 - pxw / 2).clamp(self.mon.left, (self.mon.right - pxw).max(self.mon.left));
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -1535,6 +1885,15 @@ impl App {
             let _ = AppendMenuW(m, hf, ID_HIDE, w!("Hide until pulled down from the top"));
             let flags = if sys::startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(m, flags, ID_STARTUP, w!("Start with Windows"));
+            let nc = if self.no_capture { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(m, nc, ID_NOCAP, w!("Hide from screen shares and recordings"));
+            let rp = if self.pos.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(m, rp, ID_RESETPOS, w!("Move back to the top center"));
+            let sc = if self.song_color { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(m, sc, ID_SONGCOL, w!("Match the accent to the song's cover"));
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(m, MF_STRING, ID_SHOT, w!("Screenshot an area\tCtrl+PrtScn"));
+            let _ = AppendMenuW(m, MF_STRING, ID_EDIT, w!("Edit a picture…"));
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w!("Tip: press F9 to hide or show"));
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -1565,6 +1924,26 @@ impl App {
                 }
                 ID_QUIT => {
                     let _ = DestroyWindow(self.hwnd);
+                }
+                ID_SHOT => self.start_shot(snip::Mode::Area),
+                ID_EDIT => snip::open_picture(self.accent_rgb()),
+                ID_RESETPOS => {
+                    self.pos = None;
+                    sys::set_setting("pos", "");
+                    self.update_monitor();
+                    self.fmts.clear();
+                    self.render();
+                }
+                ID_SONGCOL => {
+                    self.song_color = !self.song_color;
+                    sys::set_setting("songcolor", if self.song_color { "1" } else { "0" });
+                    self.retarget_acc();
+                    self.kick();
+                }
+                ID_NOCAP => {
+                    self.no_capture = !self.no_capture;
+                    sys::set_setting("nocapture", if self.no_capture { "1" } else { "0" });
+                    self.apply_no_capture();
                 }
                 _ => {}
             }
@@ -1784,7 +2163,29 @@ impl App {
     // ---------- palette derived from the accent ----------
 
     fn acc(&self) -> Col {
-        Col::hex(self.accent, 1.0)
+        let to = Col::hex(self.accent_rgb(), 1.0);
+        match self.acc_change {
+            Some(t) => {
+                let k = (t.elapsed().as_secs_f32() / 0.6).min(1.0);
+                let e = k * k * (3.0 - 2.0 * k);
+                self.acc_from.mix(to, e)
+            }
+            None => to,
+        }
+    }
+
+    /// Fade to a new accent when the song (or the setting) changes it.
+    fn retarget_acc(&mut self) {
+        let t = self.accent_rgb();
+        if t != self.acc_shown {
+            self.acc_from = self.acc();
+            self.acc_shown = t;
+            self.acc_change = Some(Instant::now());
+        }
+    }
+
+    fn acc_fading(&self) -> bool {
+        self.acc_change.map_or(false, |t| t.elapsed().as_secs_f32() < 0.6)
     }
     fn panel_bg(&self) -> Col {
         self.acc().mix(Col(0.04, 0.05, 0.08, 1.0), 0.80).a(0.95)
@@ -1979,8 +2380,11 @@ impl App {
                 return;
             }
 
-            let x = self.mon.left + ((self.mon.right - self.mon.left) - pxw) / 2;
-            let y = self.mon.top - (self.slide.p.clamp(-0.2, 1.0) * pxh as f32).round() as i32;
+            let (ax, ay) = self.anchor();
+            let x = (ax - pxw / 2).clamp(self.mon.left, (self.mon.right - pxw).max(self.mon.left));
+            // the open panel always stays on screen, even when the island sits low
+            let base = ay.clamp(self.mon.top, (self.mon.bottom - pxh).max(self.mon.top));
+            let y = base - (self.slide.p.clamp(-0.2, 1.0) * (base - self.mon.top + pxh) as f32).round() as i32;
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -2035,6 +2439,9 @@ impl App {
             View::Clip => self.draw_clip(ox, oy),
             View::Color => self.draw_color(ox, oy),
             View::Todo => self.draw_todo(ox, oy),
+            View::Shot => self.draw_shot(ox, oy),
+            View::Weather => self.draw_weather(ox, oy),
+            View::Wallet => self.draw_wallet(ox, oy),
         }
         // label row
         let label = if let Some((t, _)) = &self.toast {
@@ -2110,8 +2517,27 @@ impl App {
         let y2 = y1 + th + 10.0;
         let n = BUTTONS.len() as f32;
         let bw = (PANEL_W - 2.0 * PAD - 10.0 * (n - 1.0)) / n;
-        for (i, b) in BUTTONS.iter().enumerate() {
-            let r = R::new(ox + PAD + i as f32 * (bw + 10.0), y2, bw, 64.0);
+        let x0 = ox + PAD;
+        let stride = bw + 10.0;
+        let order = self.btn_order.clone();
+        let mut lifted = None;
+        for (slot, &i) in order.iter().enumerate() {
+            let r = R::new(x0 + slot as f32 * stride, y2, bw, 64.0);
+            if let Some(x) = self.drag_x(Row::Home, i, x0, stride, order.len()) {
+                lifted = Some((i, R::new(x, y2 - 3.0, bw, 64.0)));
+                continue;
+            }
+            self.draw_home_btn(i, r);
+            self.hit(r, Hit::Button(i));
+        }
+        if let Some((i, r)) = lifted {
+            self.fill_rr(R::new(r.x + 2.0, r.y + 6.0, r.w, r.h), 18.0, Col(0.0, 0.0, 0.0, 0.35));
+            self.draw_home_btn(i, r);
+        }
+    }
+
+    fn draw_home_btn(&mut self, i: usize, r: R) {
+        let b = &BUTTONS[i];
             let (tb, hot) = (self.tile_bg(), self.hot());
             self.tile(r, 18.0, tb, hot, Hit::Button(i));
             if i == 2 {
@@ -2131,8 +2557,6 @@ impl App {
                     self.text(&n, R::new(bx - 9.0, by - 8.0, 18.0, 16.0), 9.5, 700, fg, 1);
                 }
             }
-            self.hit(r, Hit::Button(i));
-        }
     }
 
     fn draw_media_tile(&mut self, r: R) {

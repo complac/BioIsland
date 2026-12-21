@@ -10,7 +10,7 @@ pub struct Tool {
     pub hint: &'static str,
 }
 
-pub const TOOLS: [Tool; 8] = [
+pub const TOOLS: [Tool; 9] = [
     Tool { icon: '\u{E8D6}', label: "MP4 to MP3", hint: "MP4 to MP3: pull the audio out of a video" },
     Tool { icon: '\u{E73F}', label: "Shrink image", hint: "Shrink image: make a picture's file smaller" },
     Tool { icon: '\u{E714}', label: "Make a GIF", hint: "Make a GIF from a video or a picture" },
@@ -18,7 +18,8 @@ pub const TOOLS: [Tool; 8] = [
     Tool { icon: '\u{E916}', label: "Timer", hint: "Timer: the countdown shows in the island" },
     Tool { icon: '\u{ED14}', label: "QR code", hint: "QR code: turn a link into a code your phone can scan" },
     Tool { icon: '\u{E8C7}', label: "Currency", hint: "Currency converter with your favorite currencies" },
-    Tool { icon: '\u{E70B}', label: "Notes", hint: "Notes: a notepad that saves itself" },
+    Tool { icon: '\u{E70B}', label: "Notes", hint: "Notes: as many notes as you like, saved automatically" },
+    Tool { icon: '\u{E825}', label: "Wallets", hint: "Wallet lookup: see what a Bitcoin, Ethereum, Solana or Tron address holds" },
 ];
 
 const TIMER_PRESETS: [u32; 8] = [1, 3, 5, 10, 15, 25, 45, 60];
@@ -132,16 +133,61 @@ impl App {
                 self.kick();
             }
         }
-        if self.notes_dirty {
-            self.notes_dirty = false;
-            sys::save_notes(&self.notes);
+        self.save_note();
+    }
+
+    /// Write the open note if it changed.
+    pub fn save_note(&mut self) {
+        if !self.notes_dirty {
+            return;
         }
+        self.notes_dirty = false;
+        if let Some(n) = self.notes.get_mut(self.note_sel) {
+            n.modified = sys::unix_now();
+            if n.text.trim().is_empty() {
+                sys::delete_note(&n.id);
+            } else {
+                sys::save_note(n);
+            }
+        }
+    }
+
+    /// Leave the open note: save it, and drop it if it's empty.
+    fn leave_note(&mut self) {
+        self.save_note();
+        if let Some(n) = self.notes.get(self.note_sel) {
+            if n.text.trim().is_empty() && self.notes.len() > 1 {
+                sys::delete_note(&n.id);
+                self.notes.remove(self.note_sel);
+                self.note_sel = self.note_sel.min(self.notes.len().saturating_sub(1));
+            }
+        }
+    }
+
+    fn new_note(&mut self) {
+        if self.focus != Field::None {
+            self.blur();
+        }
+        self.leave_note();
+        if let Some(n) = self.notes.first() {
+            if n.text.trim().is_empty() {
+                self.note_sel = 0;
+                self.note_scroll = 0;
+                self.focus_on(Field::Notes);
+                return;
+            }
+        }
+        self.notes.insert(0, sys::Note { id: sys::new_note_id(), text: String::new(), modified: sys::unix_now() });
+        self.note_sel = 0;
+        self.note_scroll = 0;
+        self.focus_on(Field::Notes);
     }
 
     pub fn tools_char(&mut self, c: u32) {
         let hwnd = self.hwnd;
         match self.focus {
-            Field::Notes => match edit(&mut self.notes, &mut self.hi_sur, c, 20_000, true, hwnd) {
+            Field::Notes if self.notes.is_empty() => {}
+            Field::Notes => match edit(&mut self.notes[self.note_sel].text, &mut self.hi_sur, c, 20_000, true, hwnd) {
                 Edit::Esc => self.blur(),
                 Edit::Changed => self.notes_dirty = true,
                 _ => {}
@@ -153,6 +199,16 @@ impl App {
                     self.qr = if t.is_empty() { None } else { tools::qr(&t) };
                 }
                 Edit::Nothing => {}
+            },
+            Field::City => match edit(&mut self.wx_query, &mut self.hi_sur, c, 80, false, hwnd) {
+                Edit::Esc => self.blur(),
+                Edit::Enter => self.click_tools(Hit::WxGo),
+                _ => {}
+            },
+            Field::Wallet => match edit(&mut self.wal_addr, &mut self.hi_sur, c, 120, false, hwnd) {
+                Edit::Esc => self.blur(),
+                Edit::Enter => self.click_tools(Hit::WalletGo),
+                _ => {}
             },
             _ => {}
         }
@@ -181,7 +237,9 @@ impl App {
 
     pub fn open_tool_view(&mut self, v: View) {
         if v == View::Notes && !self.notes_dirty {
-            self.notes = sys::load_notes();
+            self.notes = sys::load_all_notes();
+            self.note_sel = 0;
+            self.note_scroll = 0;
         }
         if v == View::Convert {
             let st = self.job.lock().map(|g| g.clone()).unwrap_or(JobState::Idle);
@@ -204,6 +262,82 @@ impl App {
             Hit::Quote => self.next_quote(),
             Hit::Markets => markets::refresh(true, self.hwnd.0 as isize, WM_APP_MARKETS, self.markets.clone()),
             Hit::DevicesCard => sys::launch("ms-settings:bluetooth"),
+            Hit::ShotArea => self.start_shot(snip::Mode::Area),
+            Hit::ShotFull => self.start_shot(snip::Mode::Full),
+            Hit::ShotEdit => snip::open_picture(self.accent_rgb()),
+            Hit::ShotFolder => sys::launch(&snip::shots_dir().to_string_lossy()),
+            Hit::WeatherCard => {
+                self.go(View::Weather);
+                if self.wx.place.is_none() {
+                    self.focus_on(Field::City);
+                }
+            }
+            Hit::WxBox => self.focus_on(Field::City),
+            Hit::WxChange => {
+                self.wx_query.clear();
+                if let Ok(mut g) = self.wx_st.lock() {
+                    g.results.clear();
+                    g.searched = false;
+                    g.error = None;
+                    self.wx = g.clone();
+                }
+                self.focus_on(Field::City);
+            }
+            Hit::WxGo => {
+                let q = self.wx_query.trim().to_string();
+                if q.chars().count() >= 2 {
+                    weather::search(q, self.hwnd.0 as isize, WM_APP_WX, self.wx_st.clone());
+                }
+            }
+            Hit::WxResult(i) => {
+                if let Some(p) = self.wx.results.get(i).cloned() {
+                    if self.focus != Field::None {
+                        self.blur();
+                    }
+                    if let Ok(mut g) = self.wx_st.lock() {
+                        g.place = Some(p);
+                        g.now = None;
+                        g.results.clear();
+                        g.searched = false;
+                        weather::save(&g);
+                    }
+                    self.wx_query.clear();
+                    weather::fetch(self.hwnd.0 as isize, WM_APP_WX, self.wx_st.clone());
+                    if let Ok(g) = self.wx_st.lock() {
+                        self.wx = g.clone();
+                    }
+                }
+            }
+            Hit::WxUnits => {
+                if let Ok(mut g) = self.wx_st.lock() {
+                    g.fahrenheit = !g.fahrenheit;
+                    g.now = None;
+                    weather::save(&g);
+                }
+                weather::fetch(self.hwnd.0 as isize, WM_APP_WX, self.wx_st.clone());
+                if let Ok(g) = self.wx_st.lock() {
+                    self.wx = g.clone();
+                }
+            }
+            Hit::WalletBox => self.focus_on(Field::Wallet),
+            Hit::WalletPaste => {
+                if let Some(t) = sys::clipboard_text(self.hwnd) {
+                    self.wal_addr = t.trim().chars().take(120).collect();
+                    self.click_tools(Hit::WalletGo);
+                }
+            }
+            Hit::WalletGo => {
+                let a = self.wal_addr.trim().to_string();
+                if !a.is_empty() {
+                    if self.focus != Field::None {
+                        self.blur();
+                    }
+                    wallet::lookup(a, self.hwnd.0 as isize, WM_APP_WALLET, self.wal_st.clone());
+                    if let Ok(g) = self.wal_st.lock() {
+                        self.wal = g.clone();
+                    }
+                }
+            }
             Hit::Tool(i) => match i {
                 0 | 1 | 2 => {
                     self.job_kind = [JobKind::Mp3, JobKind::Shrink, JobKind::Gif][i];
@@ -213,19 +347,57 @@ impl App {
                 4 => self.open_tool_view(View::Timer),
                 5 => self.open_tool_view(View::Qr),
                 6 => self.open_currency(),
-                _ => self.open_tool_view(View::Notes),
+                7 => self.open_tool_view(View::Notes),
+                _ => {
+                    self.open_tool_view(View::Wallet);
+                    if self.wal.report.is_none() {
+                        self.focus_on(Field::Wallet);
+                    }
+                }
             },
-            Hit::NotesBox => self.focus_on(Field::Notes),
+            Hit::NotesBox => {
+                if self.notes.is_empty() {
+                    self.new_note();
+                } else {
+                    self.focus_on(Field::Notes);
+                }
+            }
+            Hit::NoteNew => self.new_note(),
+            Hit::NoteItem(i) => {
+                if i != self.note_sel {
+                    if self.focus != Field::None {
+                        self.blur();
+                    }
+                    let id = self.notes.get(i).map(|n| n.id.clone());
+                    self.leave_note();
+                    self.note_sel = id.and_then(|id| self.notes.iter().position(|n| n.id == id)).unwrap_or(0);
+                }
+            }
+            Hit::NoteDel => {
+                if self.focus != Field::None {
+                    self.blur();
+                }
+                if self.note_sel < self.notes.len() {
+                    let n = self.notes.remove(self.note_sel);
+                    self.notes_dirty = false;
+                    sys::delete_note(&n.id);
+                    self.note_sel = self.note_sel.min(self.notes.len().saturating_sub(1));
+                    self.toast("Note moved to the Recycle Bin");
+                }
+            }
             Hit::NotesCopy => {
-                if sys::set_clipboard_text(self.hwnd, &self.notes) {
-                    self.toast("Notes copied");
+                if let Some(n) = self.notes.get(self.note_sel) {
+                    if sys::set_clipboard_text(self.hwnd, &n.text) {
+                        self.toast("Note copied");
+                    }
                 }
             }
             Hit::NotesOpen => {
-                self.notes_dirty = false;
-                sys::save_notes(&self.notes);
-                if let Some(p) = sys::notes_path() {
-                    sys::launch(&p.to_string_lossy());
+                self.save_note();
+                if let Some(p) = self.notes.get(self.note_sel).and_then(|n| sys::note_path(&n.id)) {
+                    if p.exists() {
+                        sys::launch(&p.to_string_lossy());
+                    }
                 }
             }
             Hit::TimerPreset(i) => {
@@ -332,6 +504,18 @@ impl App {
                 }
             }
             Hit::DevicesCard => "Device batteries  ·  open Bluetooth settings".into(),
+            Hit::ShotArea => "Drag over an area, or click a window".into(),
+            Hit::ShotFull => "Every screen at once".into(),
+            Hit::ShotEdit => "Blur, paint, crop, add arrows or text to any picture".into(),
+            Hit::ShotFolder => "Open your Screenshots folder".into(),
+            Hit::WeatherCard => match &self.wx.place {
+                Some(p) => format!("Weather in {}  ·  Open-Meteo.com", p.label()),
+                None => "Weather: search any city. BioIsland never uses your location".into(),
+            },
+            Hit::WxUnits => "Switch between °C and °F".into(),
+            Hit::WxChange => "Search another city".into(),
+            Hit::WxResult(_) => "Show the weather here".into(),
+            Hit::WalletPaste => "Paste an address from your clipboard and look it up".into(),
             Hit::Tool(i) => TOOLS[i].hint.into(),
             Hit::Dot(0) => "Home".into(),
             Hit::Dot(_) => "Tools".into(),
@@ -340,10 +524,16 @@ impl App {
                     if self.focus == Field::Notes {
                         "Typing  ·  Enter for a new line, Esc to stop".into()
                     } else {
-                        "Saved automatically".into()
+                        match self.notes.len() {
+                            0 => "Notes save by themselves".into(),
+                            1 => "1 note  ·  saved automatically".into(),
+                            n => format!("{} notes  ·  saved automatically  ·  scroll the list for more", n),
+                        }
                     }
                 }
                 View::Timer => "The countdown shows in the island while it runs".into(),
+                View::Weather => "Weather data by Open-Meteo.com  ·  places from GeoNames  ·  your location is never used".into(),
+                View::Wallet => "Public data only: an address is all it needs. Never type a recovery phrase or private key anywhere".into(),
                 View::Qr => "Scan it with your phone's camera to open the link".into(),
                 View::Picker => {
                     if tools::picking() {
@@ -409,9 +599,10 @@ impl App {
         let th = 130.0;
         let devs = self.devs.clone();
         let has_devs = !devs.is_empty();
-        let (qw, nw) = if has_devs { (276.0, 214.0) } else { (468.0, 210.0) };
+        let (qw, ww, nw) = if has_devs { (176.0, 150.0, 210.0) } else { (300.0, 158.0, 210.0) };
         let qr = R::new(ox + PAD, y1, qw, th);
-        let nr = R::new(qr.x + qr.w + 10.0, y1, nw, th);
+        let wr = R::new(qr.x + qr.w + 10.0, y1, ww, th);
+        let nr = R::new(wr.x + wr.w + 10.0, y1, nw, th);
         let dr = R::new(nr.x + nr.w + 10.0, y1, ox + PANEL_W - PAD - (nr.x + nr.w + 10.0), th);
 
         // quote card
@@ -431,6 +622,8 @@ impl App {
         } else {
             self.text("No quotes yet", R::new(qr.x, qr.y, qr.w, qr.h), 13.0, 500, WHITE.a(0.5), 1);
         }
+
+        self.draw_weather_card(wr, tb, hot);
 
         // markets card
         self.tile(nr, 22.0, tb, hot, Hit::Markets);
@@ -486,42 +679,120 @@ impl App {
         let y2 = y1 + th + 10.0;
         let n = TOOLS.len() as f32;
         let bw = (PANEL_W - 2.0 * PAD - 10.0 * (n - 1.0)) / n;
-        for (i, t) in TOOLS.iter().enumerate() {
-            let r = R::new(ox + PAD + i as f32 * (bw + 10.0), y2, bw, 86.0);
-            let label_size = if bw < 100.0 { 10.5 } else { 11.5 };
-            let h = Hit::Tool(i);
-            self.tile(r, 20.0, tb, hot, h);
-            self.hit(r, h);
-            let a = self.hv(h);
-            self.icon(t.icon, r.cx(), r.cy() - 11.0, 19.0 + 2.0 * a, WHITE.a(0.92));
-            self.text(t.label, R::new(r.x + 2.0, r.cy() + 12.0, r.w - 4.0, 18.0), label_size, 600, WHITE.a(0.85), 1);
-            if i == 4 && self.timer_end.is_some() {
-                self.circle(r.x + r.w - 14.0, r.y + 14.0, 4.0, self.acc().mix(WHITE, 0.3));
+        let x0 = ox + PAD;
+        let stride = bw + 10.0;
+        let order = self.tool_order.clone();
+        let mut lifted = None;
+        for (slot, &i) in order.iter().enumerate() {
+            let r = R::new(x0 + slot as f32 * stride, y2, bw, 86.0);
+            if let Some(x) = self.drag_x(Row::Tools, i, x0, stride, order.len()) {
+                lifted = Some((i, R::new(x, y2 - 3.0, bw, 86.0)));
+                continue;
             }
+            self.draw_tool_btn(i, r, bw, tb, hot);
+            self.hit(r, Hit::Tool(i));
+        }
+        if let Some((i, r)) = lifted {
+            self.fill_rr(R::new(r.x + 2.0, r.y + 6.0, r.w, r.h), 20.0, Col(0.0, 0.0, 0.0, 0.35));
+            self.draw_tool_btn(i, r, bw, tb, hot);
+        }
+    }
+
+    fn draw_tool_btn(&mut self, i: usize, r: R, bw: f32, tb: Col, hot: Col) {
+        let t = &TOOLS[i];
+        let label_size = if bw < 75.0 { 10.0 } else if bw < 100.0 { 10.5 } else { 11.5 };
+        let h = Hit::Tool(i);
+        self.tile(r, 20.0, tb, hot, h);
+        let a = self.hv(h);
+        self.icon(t.icon, r.cx(), r.cy() - 11.0, 19.0 + 2.0 * a, WHITE.a(0.92));
+        self.text(t.label, R::new(r.x + 2.0, r.cy() + 12.0, r.w - 4.0, 18.0), label_size, 600, WHITE.a(0.85), 1);
+        if i == 4 && self.timer_end.is_some() {
+            self.circle(r.x + r.w - 14.0, r.y + 14.0, 4.0, self.acc().mix(WHITE, 0.3));
         }
     }
 
     pub fn draw_notes(&mut self, ox: f32, oy: f32) {
         self.header(ox, oy, "Notes", false, false);
         let right = ox + PANEL_W - PAD;
-        let open = R::new(right - 140.0, oy + PAD, 140.0, 32.0);
-        let copy = R::new(open.x - 90.0, oy + PAD, 80.0, 32.0);
-        self.small_btn(open, Hit::NotesOpen);
-        self.text("Open in Notepad", open, 12.0, 600, WHITE, 1);
-        self.small_btn(copy, Hit::NotesCopy);
-        self.text("Copy all", copy, 12.0, 600, WHITE, 1);
+        let has = self.note_sel < self.notes.len();
+        // buttons: New note (accent), Open in Notepad, Copy, Delete
+        let new = R::new(right - 110.0, oy + PAD, 110.0, 32.0);
+        let (acc, hot) = (self.acc(), self.acc().mix(WHITE, 0.15));
+        self.tile(new, 16.0, acc, hot, Hit::NoteNew);
+        self.hit(new, Hit::NoteNew);
+        let fg = self.on_acc();
+        self.icon('\u{E710}', new.x + 20.0, new.cy(), 12.0, fg);
+        self.text("New note", R::new(new.x + 30.0, new.y, new.w - 36.0, new.h), 12.5, 650, fg, 1);
+        if has {
+            let del = R::new(new.x - 42.0, oy + PAD, 32.0, 32.0);
+            self.small_btn(del, Hit::NoteDel);
+            self.icon('\u{E74D}', del.cx(), del.cy(), 13.0, WHITE.a(0.9));
+            let copy = R::new(del.x - 70.0, oy + PAD, 62.0, 32.0);
+            self.small_btn(copy, Hit::NotesCopy);
+            self.text("Copy", copy, 12.0, 600, WHITE, 1);
+            let open = R::new(copy.x - 128.0, oy + PAD, 120.0, 32.0);
+            self.small_btn(open, Hit::NotesOpen);
+            self.text("Open in Notepad", open, 12.0, 600, WHITE, 1);
+        }
+
+        // list of notes on the left
+        let list = R::new(ox + PAD, oy + 58.0, 214.0, 192.0);
+        self.fill_rr(list, 14.0, WHITE.a(0.05));
+        let row_h = 46.0;
+        let n = self.notes.len();
+        self.note_scroll = self.note_scroll.min(n.saturating_sub(4));
+        if n == 0 {
+            self.text("No notes yet", R::new(list.x, list.y, list.w, list.h), 12.5, 500, WHITE.a(0.45), 1);
+        }
+        for vi in 0..4 {
+            let i = self.note_scroll + vi;
+            if i >= n {
+                break;
+            }
+            let r = R::new(list.x + 4.0, list.y + 4.0 + vi as f32 * (row_h + 1.0), list.w - 8.0, row_h);
+            let h = Hit::NoteItem(i);
+            let sel = i == self.note_sel;
+            let a = self.hv(h);
+            if sel {
+                self.fill_rr(r, 10.0, self.acc().a(0.32));
+            } else if a > 0.0 {
+                self.fill_rr(r, 10.0, WHITE.a(0.07 * a));
+            }
+            self.hit(r, h);
+            let (title, when, prev) = {
+                let note = &self.notes[i];
+                (note.title(), sys::when(note.modified), note.preview())
+            };
+            self.text(&title, R::new(r.x + 10.0, r.y + 5.0, r.w - 20.0, 18.0), 12.5, 650, WHITE.a(0.95), 0);
+            self.text(&format!("{}   {}", when, prev), R::new(r.x + 10.0, r.y + 24.0, r.w - 20.0, 16.0), 11.0, 500, WHITE.a(0.5), 0);
+        }
+        if n > 4 {
+            // a thin scroll hint
+            let track = R::new(list.x + list.w - 5.0, list.y + 10.0, 2.5, list.h - 20.0);
+            let k = 4.0 / n as f32;
+            let pos = self.note_scroll as f32 / (n - 4) as f32;
+            let th = (track.h * k).max(18.0);
+            self.fill_rr(R::new(track.x, track.y + (track.h - th) * pos, track.w, th), 1.25, WHITE.a(0.3));
+        }
+
+        // the open note on the right
         let focused = self.focus == Field::Notes;
-        let bx = R::new(ox + PAD, oy + 58.0, PANEL_W - 2.0 * PAD, 192.0);
+        let bx = R::new(list.x + list.w + 10.0, oy + 58.0, right - (list.x + list.w + 10.0), 192.0);
         self.fill_rr(bx, 14.0, WHITE.a(if focused { 0.1 } else { 0.06 }));
         if focused {
             self.stroke_rr(bx.inset(0.75), 14.0, self.acc().mix(WHITE, 0.3), 1.5);
         }
         self.hit(bx, Hit::NotesBox);
         let area = bx.inset(14.0);
-        if self.notes.is_empty() && !focused {
-            self.text("Click here and start typing. Notes save by themselves.", R::new(area.x, area.y, area.w, 20.0), 13.0, 400, WHITE.a(0.45), 0);
+        let text = self.notes.get(self.note_sel).map(|n| n.text.clone()).unwrap_or_default();
+        if text.is_empty() && !focused {
+            let msg = if n == 0 { "Click here or New note to start writing." } else { "Empty note. Click here and type." };
+            self.text(msg, R::new(area.x, area.y, area.w, 20.0), 13.0, 400, WHITE.a(0.45), 0);
         } else {
-            let shown = format!("{}{}", self.notes, if focused { "|" } else { "" });
+            // long notes show their end while you type, like a real editor scrolled down
+            let lines: Vec<&str> = text.split('\n').collect();
+            let shown = if focused && lines.len() > 9 { lines[lines.len() - 9..].join("\n") } else { text.clone() };
+            let shown = format!("{}{}", shown, if focused { "|" } else { "" });
             self.wrapped(&shown, area, 13.0, 400, WHITE.a(0.92), true);
         }
     }
@@ -1080,6 +1351,252 @@ impl App {
         }
         if list.is_empty() {
             self.text("No currency matches that", R::new(ox, oy + 160.0, PANEL_W, 60.0), 12.5, 500, WHITE.a(0.5), 1);
+        }
+    }
+
+    pub fn draw_shot(&mut self, ox: f32, oy: f32) {
+        self.header(ox, oy, "Screenshot", false, false);
+        let tb = self.tile_bg();
+        let hot = self.hot();
+        let items = [
+            (Hit::ShotArea, '\u{E7A8}', "Area or window"),
+            (Hit::ShotFull, '\u{E740}', "Full screen"),
+            (Hit::ShotEdit, '\u{E70F}', "Edit a picture"),
+        ];
+        let gap = 12.0;
+        let w = (PANEL_W - 2.0 * PAD - 2.0 * gap) / 3.0;
+        for (i, (h, ic, label)) in items.iter().enumerate() {
+            let r = R::new(ox + PAD + i as f32 * (w + gap), oy + 62.0, w, 112.0);
+            self.tile(r, 22.0, tb, hot, *h);
+            self.hit(r, *h);
+            let a = self.hv(*h);
+            self.icon(*ic, r.cx(), r.cy() - 14.0, 26.0 + 3.0 * a, WHITE.a(0.92));
+            self.text(label, R::new(r.x, r.cy() + 16.0, r.w, 22.0), 13.5, 650, WHITE.a(0.9), 1);
+        }
+        let y = oy + 188.0;
+        self.text(
+            "Copied as soon as you take it, and saved in your Screenshots folder.  Ctrl+PrtScn works from anywhere.",
+            R::new(ox + PAD, y, PANEL_W - 2.0 * PAD - 190.0, 40.0),
+            12.0,
+            500,
+            WHITE.a(0.6),
+            10,
+        );
+        let f = R::new(ox + PANEL_W - PAD - 176.0, y, 176.0, 34.0);
+        self.small_btn(f, Hit::ShotFolder);
+        self.text("Open Screenshots folder", f, 12.0, 600, WHITE, 1);
+    }
+
+    fn temp(&self, t: f64) -> String {
+        if t.is_finite() {
+            format!("{}°", t.round() as i64)
+        } else {
+            "–".into()
+        }
+    }
+
+    fn draw_weather_card(&mut self, r: R, tb: Col, hot: Col) {
+        self.tile(r, 22.0, tb, hot, Hit::WeatherCard);
+        self.hit(r, Hit::WeatherCard);
+        let wx = self.wx.clone();
+        match (&wx.place, &wx.now) {
+            (None, _) => {
+                self.text("\u{26C5}", R::new(r.x + 14.0, r.y + 10.0, 30.0, 26.0), 18.0, 500, WHITE, 0);
+                self.text("Weather", R::new(r.x + 40.0, r.y + 12.0, r.w - 50.0, 20.0), 13.0, 650, WHITE, 0);
+                self.wrapped("Click to search a city", R::new(r.x + 14.0, r.y + 52.0, r.w - 28.0, 60.0), 12.0, 500, WHITE.a(0.55), false);
+            }
+            (Some(p), None) => {
+                self.text(&p.name, R::new(r.x + 14.0, r.y + 12.0, r.w - 28.0, 20.0), 13.0, 650, WHITE, 0);
+                let msg = if wx.busy { "Loading…" } else { wx.error.as_deref().unwrap_or("Click to refresh") };
+                self.wrapped(msg, R::new(r.x + 14.0, r.y + 52.0, r.w - 28.0, 60.0), 11.5, 500, WHITE.a(0.55), false);
+            }
+            (Some(p), Some(n)) => {
+                let (desc, sym) = weather::describe(n.code, n.day);
+                self.text(&p.name, R::new(r.x + 14.0, r.y + 12.0, r.w - 28.0, 20.0), 13.0, 650, WHITE, 0);
+                let t = self.temp(n.temp);
+                self.text(&t, R::new(r.x + 14.0, r.y + 36.0, r.w - 60.0, 44.0), 34.0, 600, WHITE, 0);
+                let sc = self.acc().mix(WHITE, 0.4);
+                self.text(sym, R::new(r.x + r.w - 52.0, r.y + 38.0, 40.0, 40.0), 26.0, 500, sc, 2);
+                self.text(desc, R::new(r.x + 14.0, r.y + 84.0, r.w - 28.0, 18.0), 11.5, 600, WHITE.a(0.8), 0);
+                if let Some(d) = n.days.first() {
+                    let hl = format!("H {}  L {}", self.temp(d.hi), self.temp(d.lo));
+                    self.text(&hl, R::new(r.x + 14.0, r.y + 102.0, r.w - 28.0, 18.0), 11.0, 500, WHITE.a(0.6), 0);
+                }
+            }
+        }
+    }
+
+    fn input_box(&mut self, bx: R, focused: bool, text: &str, placeholder: &str, h: Hit) {
+        self.fill_rr(bx, 13.0, WHITE.a(if focused { 0.12 } else { 0.08 }));
+        if focused {
+            self.stroke_rr(bx.inset(0.75), 13.0, self.acc().mix(WHITE, 0.3), 1.5);
+        }
+        self.hit(bx, h);
+        let tr = R::new(bx.x + 14.0, bx.y, bx.w - 28.0, bx.h);
+        if text.is_empty() && !focused {
+            self.text(placeholder, tr, 13.0, 400, WHITE.a(0.45), 0);
+        } else {
+            let n = text.chars().count();
+            let tail: String = text.chars().skip(n.saturating_sub(56)).collect();
+            self.text(&format!("{}{}", tail, if focused { "|" } else { "" }), tr, 13.0, 500, WHITE, 0);
+        }
+    }
+
+    fn accent_btn(&mut self, r: R, label: &str, h: Hit) {
+        let (acc, hot) = (self.acc(), self.acc().mix(WHITE, 0.15));
+        self.tile(r, r.h / 2.0, acc, hot, h);
+        self.hit(r, h);
+        let fg = self.on_acc();
+        self.text(label, r, 12.5, 650, fg, 1);
+    }
+
+    pub fn draw_weather(&mut self, ox: f32, oy: f32) {
+        self.header(ox, oy, "Weather", false, false);
+        let wx = self.wx.clone();
+        let right = ox + PANEL_W - PAD;
+        let unit = R::new(right - 64.0, oy + PAD, 64.0, 32.0);
+        self.small_btn(unit, Hit::WxUnits);
+        self.text(if wx.fahrenheit { "°F" } else { "°C" }, unit, 12.5, 650, WHITE, 1);
+        let searching = self.focus == Field::City || wx.place.is_none() || wx.searched;
+        if searching {
+            let bx = R::new(ox + PAD, oy + 60.0, 470.0, 40.0);
+            let q = self.wx_query.clone();
+            let f = self.focus == Field::City;
+            self.input_box(bx, f, &q, "Type a city, then press Enter", Hit::WxBox);
+            self.accent_btn(R::new(bx.x + bx.w + 10.0, bx.y, 100.0, 40.0), if wx.busy { "Searching…" } else { "Search" }, Hit::WxGo);
+            let y0 = bx.y + 52.0;
+            if let Some(e) = &wx.error {
+                self.text(e, R::new(bx.x, y0, 560.0, 20.0), 12.0, 500, Col::hex(0xFF6B6B, 1.0), 0);
+            } else if wx.searched && wx.results.is_empty() && !wx.busy {
+                self.text("No places found. Try another spelling", R::new(bx.x, y0, 560.0, 20.0), 12.0, 500, WHITE.a(0.55), 0);
+            }
+            for (i, p) in wx.results.iter().take(4).enumerate() {
+                let r = R::new(bx.x, y0 + i as f32 * 34.0, PANEL_W - 2.0 * PAD, 30.0);
+                let h = Hit::WxResult(i);
+                let a = self.hv(h);
+                self.fill_rr(r, 10.0, WHITE.a(0.05 + 0.08 * a));
+                self.hit(r, h);
+                self.text(&p.label(), R::new(r.x + 12.0, r.y, r.w - 24.0, r.h), 12.5, 600, WHITE.a(0.92), 0);
+            }
+            return;
+        }
+        let Some(p) = wx.place.clone() else { return };
+        let ch = R::new(unit.x - 130.0, oy + PAD, 120.0, 32.0);
+        self.small_btn(ch, Hit::WxChange);
+        self.text("Change city", ch, 12.0, 600, WHITE, 1);
+        self.text(&p.label(), R::new(ox + PAD, oy + 54.0, 420.0, 22.0), 14.0, 650, WHITE, 0);
+        match &wx.now {
+            None => {
+                let msg = if wx.busy { "Loading the weather…" } else { wx.error.as_deref().unwrap_or("No weather yet") };
+                self.text(msg, R::new(ox + PAD, oy + 90.0, 500.0, 24.0), 13.0, 500, WHITE.a(0.6), 0);
+            }
+            Some(n) => {
+                let (desc, sym) = weather::describe(n.code, n.day);
+                let sc = self.acc().mix(WHITE, 0.4);
+                self.text(sym, R::new(ox + PAD, oy + 84.0, 60.0, 60.0), 40.0, 500, sc, 0);
+                let t = self.temp(n.temp);
+                self.text(&t, R::new(ox + PAD + 64.0, oy + 80.0, 150.0, 64.0), 50.0, 600, WHITE, 0);
+                let x = ox + PAD + 210.0;
+                self.text(desc, R::new(x, oy + 84.0, 220.0, 22.0), 15.0, 650, WHITE, 0);
+                let feels = format!("Feels like {}", self.temp(n.feels));
+                self.text(&feels, R::new(x, oy + 108.0, 220.0, 18.0), 12.0, 500, WHITE.a(0.7), 0);
+                let unit_w = if wx.fahrenheit { "mph" } else { "km/h" };
+                let extra = format!("Humidity {}%  ·  Wind {} {}", n.humidity.round(), n.wind.round(), unit_w);
+                self.text(&extra, R::new(x, oy + 126.0, 300.0, 18.0), 12.0, 500, WHITE.a(0.7), 0);
+                // the next days
+                let days: Vec<weather::Day> = n.days.iter().take(6).cloned().collect();
+                let w = (PANEL_W - 2.0 * PAD - 5.0 * 8.0) / 6.0;
+                for (i, d) in days.iter().enumerate() {
+                    let r = R::new(ox + PAD + i as f32 * (w + 8.0), oy + 158.0, w, 84.0);
+                    self.fill_rr(r, 14.0, WHITE.a(0.06));
+                    let name = if i == 0 { "Today" } else { weather::weekday(&d.date) };
+                    self.text(name, R::new(r.x, r.y + 6.0, r.w, 18.0), 11.5, 650, WHITE.a(0.8), 1);
+                    let (_, sym) = weather::describe(d.code, true);
+                    self.text(sym, R::new(r.x, r.y + 24.0, r.w, 28.0), 19.0, 500, sc, 1);
+                    let hl = format!("{}  {}", self.temp(d.hi), self.temp(d.lo));
+                    self.text(&hl, R::new(r.x, r.y + 56.0, r.w, 18.0), 11.5, 600, WHITE.a(0.85), 1);
+                }
+            }
+        }
+    }
+
+    pub fn draw_wallet(&mut self, ox: f32, oy: f32) {
+        self.header(ox, oy, "Wallet lookup", false, false);
+        let st = self.wal.clone();
+        let bx = R::new(ox + PAD, oy + 58.0, 446.0, 38.0);
+        let a = self.wal_addr.clone();
+        let f = self.focus == Field::Wallet;
+        self.input_box(bx, f, &a, "Paste a BTC, ETH, SOL or Tron address", Hit::WalletBox);
+        let go = R::new(bx.x + bx.w + 10.0, bx.y, 104.0, 38.0);
+        self.accent_btn(go, if st.busy { "Looking…" } else { "Look up" }, Hit::WalletGo);
+        let paste = R::new(go.x + go.w + 10.0, bx.y, ox + PANEL_W - PAD - (go.x + go.w + 10.0), 38.0);
+        self.small_btn(paste, Hit::WalletPaste);
+        self.text("Paste", paste, 12.5, 600, WHITE, 1);
+        let y = bx.y + 50.0;
+        if let Some(e) = &st.error {
+            self.text(e, R::new(bx.x, y, PANEL_W - 2.0 * PAD, 20.0), 12.5, 500, Col::hex(0xFF6B6B, 1.0), 0);
+            return;
+        }
+        let Some(r) = st.report.clone() else {
+            if !a.trim().is_empty() {
+                let what = match wallet::detect(&a) {
+                    Some(c) => format!("Looks like a {} address. Press Enter to look it up", c.name()),
+                    None => "Bitcoin, Ethereum, Solana and Tron addresses work, and USDT on Ethereum, Solana and Tron".into(),
+                };
+                self.text(&what, R::new(bx.x, y, PANEL_W - 2.0 * PAD, 20.0), 12.0, 500, WHITE.a(0.55), 0);
+            } else {
+                self.wrapped(
+                    "Shows what a public address holds, and for Bitcoin how much it has received and sent in total. Only the public address is needed.",
+                    R::new(bx.x, y, PANEL_W - 2.0 * PAD, 40.0),
+                    12.0,
+                    500,
+                    WHITE.a(0.55),
+                    false,
+                );
+            }
+            return;
+        };
+        let Some(chain) = r.chain else { return };
+        let short = if r.address.len() > 20 { format!("{}…{}", &r.address[..10], &r.address[r.address.len() - 8..]) } else { r.address.clone() };
+        let hc = self.acc().mix(WHITE, 0.45);
+        self.text(&format!("{}  ·  {}", chain.name(), short), R::new(bx.x, y - 2.0, 500.0, 20.0), 12.5, 650, hc, 0);
+        let price = r.price;
+        let usd = |v: f64| price.map(|p| format!("${}", currency::money_2(v * p)));
+        let coin = |v: f64| {
+            let s = if v.abs() >= 1000.0 { format!("{:.2}", v) } else if v.abs() >= 1.0 { format!("{:.4}", v) } else { format!("{:.8}", v) };
+            let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+            format!("{} {}", s, chain.coin())
+        };
+        let mut cards: Vec<(String, String, String)> = Vec::new();
+        cards.push(("Holding".into(), coin(r.balance), usd(r.balance).unwrap_or_default()));
+        if let Some(u) = r.usdt {
+            cards.push(("USDT".into(), format!("{} USDT", currency::money_2(u)), "≈ $1 each".into()));
+        }
+        match (r.received, r.sent) {
+            (Some(rc), Some(sn)) => {
+                cards.push(("Received in total".into(), coin(rc), usd(rc).map(|s| format!("{} at today's price", s)).unwrap_or_default()));
+                cards.push(("Sent in total".into(), coin(sn), usd(sn).map(|s| format!("{} at today's price", s)).unwrap_or_default()));
+            }
+            _ => cards.push(("Sent / received".into(), "Not available".into(), "no free source for this network".into())),
+        }
+        if let Some(t) = &r.txs {
+            cards.push(("Transactions".into(), t.clone(), String::new()));
+        }
+        let n = cards.len().min(5) as f32;
+        let w = (PANEL_W - 2.0 * PAD - (n - 1.0) * 8.0) / n;
+        for (i, (k, v, sub)) in cards.iter().take(5).enumerate() {
+            let c = R::new(ox + PAD + i as f32 * (w + 8.0), y + 24.0, w, 76.0);
+            self.fill_rr(c, 14.0, WHITE.a(0.06));
+            self.text(k, R::new(c.x + 12.0, c.y + 8.0, c.w - 24.0, 16.0), 11.0, 600, WHITE.a(0.6), 0);
+            let mut size = 15.0;
+            while size > 10.0 && self.measure(v, 10_000.0, size, 650) > c.w - 24.0 {
+                size -= 0.5;
+            }
+            self.text(v, R::new(c.x + 12.0, c.y + 26.0, c.w - 24.0, 24.0), size, 650, WHITE, 0);
+            self.text(sub, R::new(c.x + 12.0, c.y + 52.0, c.w - 24.0, 16.0), 10.5, 500, WHITE.a(0.55), 0);
+        }
+        if let Some(note) = r.notes.first() {
+            self.text(note, R::new(bx.x, y + 106.0, PANEL_W - 2.0 * PAD, 18.0), 11.0, 500, WHITE.a(0.5), 0);
         }
     }
 }
