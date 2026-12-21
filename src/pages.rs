@@ -10,13 +10,14 @@ pub struct Tool {
     pub hint: &'static str,
 }
 
-pub const TOOLS: [Tool; 6] = [
+pub const TOOLS: [Tool; 7] = [
     Tool { icon: '\u{E8D6}', label: "MP4 to MP3", hint: "MP4 to MP3: pull the audio out of a video" },
     Tool { icon: '\u{E73F}', label: "Shrink image", hint: "Shrink image: make a picture's file smaller" },
     Tool { icon: '\u{E714}', label: "Make a GIF", hint: "Make a GIF from a video or a picture" },
     Tool { icon: '\u{EF3C}', label: "Color picker", hint: "Color picker: grab any color on your screen" },
     Tool { icon: '\u{E916}', label: "Timer", hint: "Timer: the countdown shows in the island" },
     Tool { icon: '\u{ED14}', label: "QR code", hint: "QR code: turn a link into a code your phone can scan" },
+    Tool { icon: '\u{E8C7}', label: "Currency", hint: "Currency converter with your favorite currencies" },
 ];
 
 const TIMER_PRESETS: [u32; 8] = [1, 3, 5, 10, 15, 25, 45, 60];
@@ -210,7 +211,8 @@ impl App {
                 }
                 3 => self.open_tool_view(View::Picker),
                 4 => self.open_tool_view(View::Timer),
-                _ => self.open_tool_view(View::Qr),
+                5 => self.open_tool_view(View::Qr),
+                _ => self.open_currency(),
             },
             Hit::NotesBox => self.focus_on(Field::Notes),
             Hit::NotesCopy => {
@@ -313,7 +315,7 @@ impl App {
                     tools::show_in_folder(p);
                 }
             }
-            _ => {}
+            other => self.click_currency(other),
         }
     }
 
@@ -343,6 +345,7 @@ impl App {
                     }
                 }
                 View::Convert => "Files are saved next to the original".into(),
+                View::Currency => self.currency_label(),
                 View::Main if self.page.p > 0.5 => "Scroll or click the dots to switch pages".into(),
                 _ => return None,
             },
@@ -456,12 +459,13 @@ impl App {
         let bw = (PANEL_W - 2.0 * PAD - 10.0 * (n - 1.0)) / n;
         for (i, t) in TOOLS.iter().enumerate() {
             let r = R::new(ox + PAD + i as f32 * (bw + 10.0), y2, bw, 86.0);
+            let label_size = if bw < 100.0 { 10.5 } else { 11.5 };
             let h = Hit::Tool(i);
             self.tile(r, 20.0, tb, hot, h);
             self.hit(r, h);
             let a = self.hv(h);
             self.icon(t.icon, r.cx(), r.cy() - 11.0, 19.0 + 2.0 * a, WHITE.a(0.92));
-            self.text(t.label, R::new(r.x + 4.0, r.cy() + 12.0, r.w - 8.0, 18.0), 11.5, 600, WHITE.a(0.85), 1);
+            self.text(t.label, R::new(r.x + 2.0, r.cy() + 12.0, r.w - 4.0, 18.0), label_size, 600, WHITE.a(0.85), 1);
             if i == 4 && self.timer_end.is_some() {
                 self.circle(r.x + r.w - 14.0, r.y + 14.0, 4.0, self.acc().mix(WHITE, 0.3));
             }
@@ -722,6 +726,331 @@ impl App {
         } else {
             self.icon('\u{E916}', panel.x + 22.0, panel.cy(), 12.0, col);
             self.text(&t, R::new(panel.x + 34.0, panel.y, panel.w - 46.0, panel.h), 12.5, 650, WHITE, 1);
+        }
+    }
+}
+
+// ---------------- currency converter ----------------
+
+const IC_STAR: char = '\u{E734}';
+const IC_STAR_FILLED: char = '\u{E735}';
+const IC_SWAP: char = '\u{E8AB}';
+const IC_DOWN: char = '\u{E70D}';
+
+fn civil_date(unix: u64) -> String {
+    // days since 1970-01-01 -> y/m/d (Howard Hinnant's algorithm)
+    let z = (unix / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{} {}, {}", &cal::MONTHS[(m - 1) as usize][..3], d, y)
+}
+
+impl App {
+    pub fn cur_amount_value(&self) -> f64 {
+        self.cur_amount.replace(',', "").trim().parse().unwrap_or(0.0)
+    }
+
+    pub fn save_currency_prefs(&self) {
+        sys::set_setting("cur_from", &self.cur_from);
+        sys::set_setting("cur_to", &self.cur_to);
+        sys::set_setting("cur_favs", &self.cur_favs.join(","));
+    }
+
+    pub fn open_currency(&mut self) {
+        let cur = self.rates.lock().map(|g| g.clone()).unwrap_or_default();
+        self.cur_rates = cur.clone();
+        currency::refresh_if_stale(&cur, self.rates_busy.clone(), self.hwnd.0 as isize, WM_APP_RATES, self.rates.clone());
+        self.cur_pick = None;
+        self.go(View::Currency);
+    }
+
+    /// Codes shown in the picker: favorites first, then A to Z, filtered by the search box.
+    pub fn cur_list(&self) -> Vec<String> {
+        let q = self.cur_search.trim().to_lowercase();
+        let mut codes: Vec<String> = if self.cur_rates.per_usd.is_empty() {
+            currency::NAMES.iter().map(|(c, _)| c.to_string()).collect()
+        } else {
+            self.cur_rates.per_usd.iter().map(|(c, _)| c.clone()).collect()
+        };
+        codes.sort();
+        codes.retain(|c| q.is_empty() || c.to_lowercase().contains(&q) || currency::name(c).to_lowercase().contains(&q));
+        let (mut favs, rest): (Vec<String>, Vec<String>) = codes.into_iter().partition(|c| self.cur_favs.contains(c));
+        favs.extend(rest);
+        favs
+    }
+
+    pub fn currency_char(&mut self, c: u32) {
+        let hwnd = self.hwnd;
+        match self.focus {
+            Field::Amount => match c {
+                8 => {
+                    self.cur_amount.pop();
+                }
+                13 | 27 => self.blur(),
+                22 => {
+                    if let Some(t) = sys::clipboard_text(hwnd) {
+                        let t: String = t.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',').take(18).collect();
+                        if !t.is_empty() {
+                            self.cur_amount = t;
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(ch) = char::from_u32(c) {
+                        let ok = ch.is_ascii_digit() || ((ch == '.') && !self.cur_amount.contains('.')) || ch == ',';
+                        if ok && self.cur_amount.len() < 18 {
+                            self.cur_amount.push(ch);
+                        }
+                    }
+                }
+            },
+            Field::CurSearch => match edit(&mut self.cur_search, &mut self.hi_sur, c, 30, false, hwnd) {
+                Edit::Esc => self.blur(),
+                Edit::Enter => {
+                    if let Some(first) = self.cur_list().first().cloned() {
+                        self.pick_currency(first);
+                    }
+                }
+                Edit::Changed => self.cur_scroll = 0,
+                Edit::Nothing => {}
+            },
+            _ => {}
+        }
+        self.render();
+    }
+
+    fn pick_currency(&mut self, code: String) {
+        match self.cur_pick {
+            Some(true) => self.cur_from = code,
+            _ => self.cur_to = code,
+        }
+        self.cur_pick = None;
+        self.cur_search.clear();
+        if self.focus == Field::CurSearch {
+            self.blur();
+        }
+        self.save_currency_prefs();
+    }
+
+    pub fn click_currency(&mut self, h: Hit) {
+        match h {
+            Hit::CurAmount => {
+                self.cur_pick = None;
+                self.focus_on(Field::Amount);
+            }
+            Hit::CurFrom | Hit::CurTo => {
+                let from = h == Hit::CurFrom;
+                if self.cur_pick == Some(from) {
+                    self.cur_pick = None;
+                } else {
+                    self.cur_pick = Some(from);
+                    self.cur_search.clear();
+                    self.cur_scroll = 0;
+                    self.focus_on(Field::CurSearch);
+                }
+            }
+            Hit::CurSwap => {
+                std::mem::swap(&mut self.cur_from, &mut self.cur_to);
+                self.save_currency_prefs();
+            }
+            Hit::CurStar => {
+                let c = self.cur_to.clone();
+                if let Some(i) = self.cur_favs.iter().position(|f| *f == c) {
+                    self.cur_favs.remove(i);
+                    self.toast(&format!("Removed {} from favorites", c));
+                } else {
+                    self.cur_favs.push(c.clone());
+                    self.toast(&format!("Added {} to favorites", c));
+                }
+                self.save_currency_prefs();
+            }
+            Hit::CurFav(i) => {
+                if let Some(c) = self.cur_favs.get(i).cloned() {
+                    if c == self.cur_to {
+                        // clicking the one already shown swaps it into "from"
+                        std::mem::swap(&mut self.cur_from, &mut self.cur_to);
+                    } else {
+                        self.cur_to = c;
+                    }
+                    self.save_currency_prefs();
+                }
+            }
+            Hit::CurItem(i) => {
+                if let Some(c) = self.cur_list().get(i).cloned() {
+                    self.pick_currency(c);
+                }
+            }
+            Hit::CurClose => {
+                self.cur_pick = None;
+                if self.focus == Field::CurSearch {
+                    self.blur();
+                }
+            }
+            Hit::CurSearchBox => self.focus_on(Field::CurSearch),
+            Hit::CurLink => sys::launch("https://www.exchangerate-api.com"),
+            _ => {}
+        }
+    }
+
+    pub fn currency_label(&self) -> String {
+        let busy = self.rates_busy.lock().map(|b| *b).unwrap_or(false);
+        if self.cur_rates.per_usd.is_empty() {
+            if busy {
+                "Loading exchange rates…".into()
+            } else {
+                "Couldn't load exchange rates. Check your internet connection.".into()
+            }
+        } else {
+            format!("Rates By Exchange Rate API  ·  updated {}", civil_date(self.cur_rates.updated))
+        }
+    }
+
+    fn cur_chip(&mut self, r: R, code: &str, h: Hit, open: bool) {
+        let (base, hot) = if open { (self.acc(), self.acc().mix(WHITE, 0.15)) } else { (WHITE.a(0.09), self.hot()) };
+        self.tile(r, 14.0, base, hot, h);
+        self.hit(r, h);
+        let fg = if open { self.on_acc() } else { WHITE };
+        self.text(code, R::new(r.x + 12.0, r.y, r.w - 30.0, r.h), 15.0, 700, fg, 0);
+        self.icon(IC_DOWN, r.x + r.w - 16.0, r.cy(), 9.0, fg.a(0.8));
+    }
+
+    pub fn draw_currency(&mut self, ox: f32, oy: f32) {
+        self.header(ox, oy, "Currency", false, false);
+        let link = R::new(ox + PANEL_W - PAD - 200.0, oy + PAD, 200.0, 32.0);
+        let lc = if self.hov(Hit::CurLink) { WHITE } else { self.acc().mix(WHITE, 0.55) };
+        self.text("Rates By Exchange Rate API", link, 11.5, 600, lc, 2);
+        self.hit(link, Hit::CurLink);
+
+        let y = oy + 60.0;
+        let focused = self.focus == Field::Amount;
+        let amt = R::new(ox + PAD, y, 170.0, 44.0);
+        self.fill_rr(amt, 14.0, WHITE.a(if focused { 0.12 } else { 0.08 }));
+        if focused {
+            self.stroke_rr(amt.inset(0.75), 14.0, self.acc().mix(WHITE, 0.3), 1.5);
+        }
+        let shown = format!("{}{}", self.cur_amount, if focused { "|" } else { "" });
+        self.text(&shown, R::new(amt.x + 14.0, amt.y, amt.w - 28.0, amt.h), 19.0, 600, WHITE, 0);
+        self.hit(amt, Hit::CurAmount);
+
+        let from = R::new(amt.x + amt.w + 10.0, y + 2.0, 96.0, 40.0);
+        let code_f = self.cur_from.clone();
+        self.cur_chip(from, &code_f, Hit::CurFrom, self.cur_pick == Some(true));
+        let swap = R::new(from.x + from.w + 8.0, y + 4.0, 36.0, 36.0);
+        self.small_btn(swap, Hit::CurSwap);
+        self.icon(IC_SWAP, swap.cx(), swap.cy(), 13.0, WHITE);
+        let to = R::new(swap.x + swap.w + 8.0, y + 2.0, 96.0, 40.0);
+        let code_t = self.cur_to.clone();
+        self.cur_chip(to, &code_t, Hit::CurTo, self.cur_pick == Some(false));
+        let star = R::new(to.x + to.w + 8.0, y + 4.0, 36.0, 36.0);
+        self.small_btn(star, Hit::CurStar);
+        let fav = self.cur_favs.contains(&self.cur_to);
+        let sc = if fav { Col::hex(0xF6D55C, 1.0) } else { WHITE };
+        self.icon(if fav { IC_STAR_FILLED } else { IC_STAR }, star.cx(), star.cy(), 14.0, sc);
+
+        let amount = self.cur_amount_value();
+        let result = self.cur_rates.convert(amount, &self.cur_from, &self.cur_to);
+        let rx = star.x + star.w + 12.0;
+        let rr = R::new(rx, y, ox + PANEL_W - PAD - rx, 44.0);
+        match result {
+            Some(v) => self.text(&format!("{} {}", currency::money(v), self.cur_to), rr, 21.0, 700, WHITE, 2),
+            None => self.text("…", rr, 21.0, 700, WHITE.a(0.5), 2),
+        }
+
+        if self.cur_pick.is_some() {
+            self.draw_currency_picker(ox, oy);
+            return;
+        }
+
+        let one = self.cur_rates.convert(1.0, &self.cur_from, &self.cur_to);
+        let sub = match one {
+            Some(v) => format!(
+                "1 {} = {} {}    ·    {} → {}",
+                self.cur_from,
+                currency::money(v),
+                self.cur_to,
+                currency::name(&self.cur_from),
+                currency::name(&self.cur_to)
+            ),
+            None => String::new(),
+        };
+        self.text(&sub, R::new(ox + PAD, y + 50.0, PANEL_W - 2.0 * PAD, 18.0), 11.5, 500, WHITE.a(0.6), 0);
+
+        self.text("FAVORITES", R::new(ox + PAD, oy + 132.0, 200.0, 16.0), 10.5, 700, WHITE.a(0.5), 0);
+        let favs = self.cur_favs.clone();
+        if favs.is_empty() {
+            self.text(
+                "Tap the star next to a currency to pin it here.",
+                R::new(ox + PAD, oy + 156.0, PANEL_W - 2.0 * PAD, 60.0),
+                12.5,
+                500,
+                WHITE.a(0.5),
+                1,
+            );
+            return;
+        }
+        let cols = 4.0;
+        let cw = (PANEL_W - 2.0 * PAD - 10.0 * (cols - 1.0)) / cols;
+        for (i, code) in favs.iter().take(8).enumerate() {
+            let r = R::new(ox + PAD + (i % 4) as f32 * (cw + 10.0), oy + 152.0 + (i / 4) as f32 * 50.0, cw, 44.0);
+            let h = Hit::CurFav(i);
+            let selected = *code == self.cur_to;
+            let (base, hot) = if selected { (self.acc().a(0.55), self.acc().mix(WHITE, 0.15).a(0.7)) } else { (WHITE.a(0.07), self.hot()) };
+            self.tile(r, 14.0, base, hot, h);
+            self.hit(r, h);
+            self.text(code, R::new(r.x + 12.0, r.y, 44.0, r.h), 13.0, 700, WHITE, 0);
+            let v = self.cur_rates.convert(amount, &self.cur_from, code).map(currency::money).unwrap_or_else(|| "…".into());
+            self.text(&v, R::new(r.x + 54.0, r.y, r.w - 66.0, r.h), 13.0, 500, WHITE.a(0.85), 2);
+        }
+    }
+
+    fn draw_currency_picker(&mut self, ox: f32, oy: f32) {
+        let focused = self.focus == Field::CurSearch;
+        let sb = R::new(ox + PAD, oy + 114.0, 300.0, 32.0);
+        self.fill_rr(sb, 11.0, WHITE.a(if focused { 0.12 } else { 0.08 }));
+        if focused {
+            self.stroke_rr(sb.inset(0.75), 11.0, self.acc().mix(WHITE, 0.3), 1.5);
+        }
+        self.icon('\u{E721}', sb.x + 16.0, sb.cy(), 11.0, WHITE.a(0.6));
+        let st = R::new(sb.x + 32.0, sb.y, sb.w - 44.0, sb.h);
+        if self.cur_search.is_empty() && !focused {
+            self.text("Search by code or name", st, 12.5, 400, WHITE.a(0.45), 0);
+        } else {
+            let s = format!("{}{}", self.cur_search, if focused { "|" } else { "" });
+            self.text(&s, st, 12.5, 500, WHITE, 0);
+        }
+        self.hit(sb, Hit::CurSearchBox);
+        let which = if self.cur_pick == Some(true) { "Convert from…" } else { "Convert to…" };
+        self.text(which, R::new(sb.x + sb.w + 14.0, sb.y, 200.0, sb.h), 12.5, 600, WHITE.a(0.7), 0);
+        let done = R::new(ox + PANEL_W - PAD - 70.0, sb.y, 70.0, 32.0);
+        self.small_btn(done, Hit::CurClose);
+        self.text("Done", done, 12.0, 600, WHITE, 1);
+
+        let list = self.cur_list();
+        let per_page = 9;
+        let max_scroll = list.len().saturating_sub(per_page).div_ceil(3);
+        self.cur_scroll = self.cur_scroll.min(max_scroll);
+        let cw = (PANEL_W - 2.0 * PAD - 20.0) / 3.0;
+        for (k, code) in list.iter().enumerate().skip(self.cur_scroll * 3).take(per_page) {
+            let j = k - self.cur_scroll * 3;
+            let r = R::new(ox + PAD + (j % 3) as f32 * (cw + 10.0), oy + 154.0 + (j / 3) as f32 * 32.0, cw, 28.0);
+            let h = Hit::CurItem(k);
+            self.tile(r, 9.0, WHITE.a(0.06), self.hot(), h);
+            self.hit(r, h);
+            let fav = self.cur_favs.contains(code);
+            if fav {
+                self.icon(IC_STAR_FILLED, r.x + 13.0, r.cy(), 9.0, Col::hex(0xF6D55C, 1.0));
+            }
+            self.text(code, R::new(r.x + 26.0, r.y, 40.0, r.h), 12.0, 700, WHITE, 0);
+            self.text(currency::name(code), R::new(r.x + 66.0, r.y, r.w - 74.0, r.h), 11.5, 400, WHITE.a(0.7), 0);
+        }
+        if list.is_empty() {
+            self.text("No currency matches that", R::new(ox, oy + 160.0, PANEL_W, 60.0), 12.5, 500, WHITE.a(0.5), 1);
         }
     }
 }

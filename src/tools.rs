@@ -14,6 +14,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
@@ -79,18 +80,88 @@ unsafe extern "system" fn ll_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     CallNextHookEx(None, code, wp, lp)
 }
 
+thread_local! {
+    /// 1x1 bitmap we copy the screen pixel into. BitBlt of one pixel is much
+    /// faster than GetPixel on the screen, which is what lets the picker run at 120 fps.
+    static SAMPLER: (HDC, *mut u32) = unsafe {
+        let dc = CreateCompatibleDC(None);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 1,
+                biHeight: -1,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        match CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) => {
+                SelectObject(dc, bmp.into());
+                (dc, bits as *mut u32)
+            }
+            Err(_) => (dc, std::ptr::null_mut()),
+        }
+    };
+}
+
 /// Color of the screen pixel under the cursor, as 0xRRGGBB.
 pub fn pixel_under_cursor() -> u32 {
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let dc = GetDC(None);
-        let c = GetPixel(dc, pt.x, pt.y).0;
-        ReleaseDC(None, dc);
-        if c == CLR_INVALID {
-            return 0;
+        SAMPLER.with(|&(mem, bits)| {
+            let screen = GetDC(None);
+            let mut out = 0;
+            if !bits.is_null() && BitBlt(mem, 0, 0, 1, 1, Some(screen), pt.x, pt.y, SRCCOPY).is_ok() {
+                out = *bits & 0x00FF_FFFF;
+            } else {
+                let c = GetPixel(screen, pt.x, pt.y).0;
+                if c != CLR_INVALID {
+                    out = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+                }
+            }
+            ReleaseDC(None, screen);
+            out
+        })
+    }
+}
+
+/// Sleeps until the next 120 fps frame boundary with a high-resolution timer.
+pub struct FramePacer {
+    timer: HANDLE,
+    next: std::time::Instant,
+}
+
+impl FramePacer {
+    pub fn new() -> Self {
+        let timer = unsafe {
+            CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+                .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))
+                .unwrap_or_default()
+        };
+        FramePacer { timer, next: std::time::Instant::now() }
+    }
+
+    pub fn wait_120(&mut self) {
+        let frame = std::time::Duration::from_micros(8_333);
+        let now = std::time::Instant::now();
+        self.next = if self.next + frame < now { now + frame } else { self.next + frame };
+        let left = self.next.saturating_duration_since(now);
+        if left.is_zero() {
+            return;
         }
-        ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+        unsafe {
+            let due = -((left.as_nanos() / 100) as i64);
+            if !self.timer.is_invalid() && SetWaitableTimer(self.timer, &due, 0, None, None, false).is_ok() {
+                WaitForSingleObject(self.timer, 50);
+            } else {
+                std::thread::sleep(left);
+            }
+        }
     }
 }
 

@@ -22,9 +22,10 @@ A tiny native app that puts an iOS-style island at the top center of your main s
   - **MP4 to MP3:** pick a video or audio file and get a 256 kbps MP3 next to it.
   - **Shrink image:** pick a picture and get a smaller JPEG next to it (max 1920 px on the long side).
   - **Make a GIF:** pick a video (10 fps, 480 px wide, first 15 seconds) or a picture.
-  - **Color picker:** click "Pick from screen", then click anywhere. The hex code is copied for you.
+  - **Color picker:** click "Pick from screen", then click anywhere. The preview follows your mouse at 120 fps, and the hex code is copied for you.
   - **Timer:** presets from 1 to 60 minutes. While it runs, the countdown shows in the resting island, and it pulses when time is up.
   - **QR code:** paste a link and save the code as a picture in your Pictures folder.
+  - **Currency:** convert between about 160 currencies (Jordanian dinar included). Star the ones you use and they show up as favorites with the converted amount. Rates By [Exchange Rate API](https://www.exchangerate-api.com), updated daily and cached so the app asks at most twice a day.
 - **Right-click the island** to turn "Start with Windows" or "Hide until pulled down from the top" on or off, or to quit.
 - **Hide mode:** the island stays out of sight. Hold the left mouse button at the very top-center edge of the screen and drag down to drop it in. It hides again when you move away. In hide mode, right-click that same top-center edge to open the menu.
 - **F9** swipes the island up out of sight, and F9 again swipes it back down. There is a tip about this at the bottom of the open panel and in the right-click menu.

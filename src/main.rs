@@ -7,6 +7,7 @@
 
 mod battery;
 mod cal;
+mod currency;
 mod media;
 mod pages;
 mod quotes;
@@ -57,6 +58,7 @@ const WM_APP_QUOTES: u32 = WM_APP + 3;
 const WM_APP_BATT: u32 = WM_APP + 4;
 const WM_APP_JOB: u32 = WM_APP + 5;
 const WM_APP_PICK: u32 = WM_APP + 6;
+const WM_APP_RATES: u32 = WM_APP + 7;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const ID_SHOW: usize = 13;
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -117,6 +119,7 @@ enum View {
     Qr,
     Picker,
     Convert,
+    Currency,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -126,6 +129,8 @@ enum Field {
     Todo,
     Notes,
     Qr,
+    Amount,
+    CurSearch,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -179,6 +184,16 @@ enum Hit {
     PickRecent(usize),
     JobChoose,
     JobShow,
+    CurAmount,
+    CurFrom,
+    CurTo,
+    CurSwap,
+    CurStar,
+    CurFav(usize),
+    CurItem(usize),
+    CurClose,
+    CurSearchBox,
+    CurLink,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -364,6 +379,16 @@ struct App {
     devices: Arc<Mutex<Vec<battery::Device>>>,
     devs: Vec<battery::Device>,
     _batt_wake: Option<mpsc::Sender<()>>,
+    rates: Arc<Mutex<currency::Rates>>,
+    rates_busy: Arc<Mutex<bool>>,
+    cur_rates: currency::Rates,
+    cur_amount: String,
+    cur_from: String,
+    cur_to: String,
+    cur_favs: Vec<String>,
+    cur_pick: Option<bool>,
+    cur_search: String,
+    cur_scroll: usize,
     hide_mode: bool,
     user_hidden: bool,
     stashed: bool,
@@ -496,6 +521,18 @@ fn main() {
             devices: Arc::new(Mutex::new(Vec::new())),
             devs: Vec::new(),
             _batt_wake: None,
+            rates: Arc::new(Mutex::new(currency::load_cache())),
+            rates_busy: Arc::new(Mutex::new(false)),
+            cur_rates: currency::Rates::default(),
+            cur_amount: "1".into(),
+            cur_from: sys::setting("cur_from").unwrap_or_else(|| "USD".into()),
+            cur_to: sys::setting("cur_to").unwrap_or_else(|| "JOD".into()),
+            cur_favs: sys::setting("cur_favs")
+                .map(|s| s.split(',').filter(|c| c.len() == 3).map(String::from).collect())
+                .unwrap_or_else(|| ["USD", "EUR", "JOD", "GBP", "SAR", "AED"].iter().map(|c| c.to_string()).collect()),
+            cur_pick: None,
+            cur_search: String::new(),
+            cur_scroll: 0,
             hide_mode: sys::setting("hide").as_deref() == Some("1"),
             stashed: sys::setting("hide").as_deref() == Some("1"),
             drag_from: None,
@@ -536,6 +573,7 @@ fn main() {
         // moves we sleep in GetMessage and use no CPU at all.
         let mut msg = MSG::default();
         let mut was_animating = false;
+        let mut pacer = tools::FramePacer::new();
         loop {
             let animating = a.animating() && !a.hidden;
             if animating {
@@ -550,7 +588,10 @@ fn main() {
                     DispatchMessageW(&msg);
                 }
                 a.frame();
-                if DwmFlush().is_err() {
+                if tools::picking() {
+                    // the color picker always runs at 120 fps, whatever the screen's refresh rate
+                    pacer.wait_120();
+                } else if DwmFlush().is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
             } else {
@@ -696,6 +737,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
                 let step = if d > 0 { -1 } else { 1 };
                 match a.view {
+                    View::Currency if a.cur_pick.is_some() => {
+                        a.cur_scroll = (a.cur_scroll as i32 + step).max(0) as usize;
+                        a.render();
+                    }
                     View::Main => {
                         a.page.set(if step > 0 { 1.0 } else { 0.0 }, 0.86);
                         a.kick();
@@ -762,6 +807,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                 }
                 a.job_state = st;
+                a.render();
+                LRESULT(0)
+            }
+            WM_APP_RATES => {
+                if let Ok(g) = a.rates.lock() {
+                    a.cur_rates = g.clone();
+                }
                 a.render();
                 LRESULT(0)
             }
@@ -1250,6 +1302,10 @@ impl App {
     fn on_char(&mut self, c: u32) {
         if matches!(self.focus, Field::Notes | Field::Qr) {
             self.tools_char(c);
+            return;
+        }
+        if matches!(self.focus, Field::Amount | Field::CurSearch) {
+            self.currency_char(c);
             return;
         }
         if self.focus == Field::Todo {
@@ -1954,6 +2010,7 @@ impl App {
             View::Qr => self.draw_qr(ox, oy),
             View::Picker => self.draw_picker(ox, oy),
             View::Convert => self.draw_convert(ox, oy),
+            View::Currency => self.draw_currency(ox, oy),
             View::Month => self.draw_month(ox, oy),
             View::Year => self.draw_year(ox, oy),
             View::Clip => self.draw_clip(ox, oy),
