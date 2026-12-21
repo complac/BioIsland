@@ -5,9 +5,13 @@
 //! driver gets loaded into the process) and DirectWrite. No browser engine, no
 //! .NET runtime, no polling when nothing is on screen: that is what keeps RAM low.
 
+mod battery;
 mod cal;
 mod media;
+mod pages;
+mod quotes;
 mod sys;
+mod tools;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -49,6 +53,11 @@ const UI_SCALE: f32 = 0.86;
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
+const WM_APP_QUOTES: u32 = WM_APP + 3;
+const WM_APP_BATT: u32 = WM_APP + 4;
+const WM_APP_JOB: u32 = WM_APP + 5;
+const WM_APP_PICK: u32 = WM_APP + 6;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const ID_SHOW: usize = 13;
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -103,6 +112,11 @@ enum View {
     Clip,
     Color,
     Todo,
+    Notes,
+    Timer,
+    Qr,
+    Picker,
+    Convert,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -110,6 +124,8 @@ enum Field {
     None,
     Hex,
     Todo,
+    Notes,
+    Qr,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -141,6 +157,28 @@ enum Hit {
     TodoItem(usize),
     TodoDel(usize),
     TodoClearDone,
+    Dot(u8),
+    Quote,
+    NotesCard,
+    DevicesCard,
+    Tool(usize),
+    NotesBox,
+    NotesCopy,
+    NotesOpen,
+    TimerPreset(usize),
+    TimerMinus,
+    TimerPlus,
+    TimerStart,
+    TimerReset,
+    QrBox,
+    QrSave,
+    QrCopy,
+    PickStart,
+    PickCopy,
+    PickAccent,
+    PickRecent(usize),
+    JobChoose,
+    JobShow,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -305,6 +343,27 @@ struct App {
     accent: u32,
     hex: String,
     focus: Field,
+    page: Spring,
+    quotes: Arc<Mutex<Vec<quotes::Quote>>>,
+    q_order: Vec<usize>,
+    q_pos: usize,
+    notes: String,
+    notes_dirty: bool,
+    timer_total: u32,
+    timer_left: f32,
+    timer_end: Option<Instant>,
+    timer_done: Option<Instant>,
+    qr_text: String,
+    qr: Option<(Vec<bool>, usize)>,
+    pick_live: u32,
+    picked: Option<u32>,
+    pick_hist: Vec<u32>,
+    job_kind: tools::JobKind,
+    job: Arc<Mutex<tools::JobState>>,
+    job_state: tools::JobState,
+    devices: Arc<Mutex<Vec<battery::Device>>>,
+    devs: Vec<battery::Device>,
+    _batt_wake: Option<mpsc::Sender<()>>,
     hide_mode: bool,
     user_hidden: bool,
     stashed: bool,
@@ -416,6 +475,27 @@ fn main() {
             accent,
             hex: format!("{:06X}", accent),
             focus: Field::None,
+            page: Spring::new(0.0, 260.0, 0.86, 0.0006),
+            quotes: Arc::new(Mutex::new(quotes::initial())),
+            q_order: Vec::new(),
+            q_pos: 0,
+            notes: sys::load_notes(),
+            notes_dirty: false,
+            timer_total: 300,
+            timer_left: 300.0,
+            timer_end: None,
+            timer_done: None,
+            qr_text: String::new(),
+            qr: None,
+            pick_live: 0,
+            picked: None,
+            pick_hist: Vec::new(),
+            job_kind: tools::JobKind::Mp3,
+            job: Arc::new(Mutex::new(tools::JobState::Idle)),
+            job_state: tools::JobState::Idle,
+            devices: Arc::new(Mutex::new(Vec::new())),
+            devs: Vec::new(),
+            _batt_wake: None,
             hide_mode: sys::setting("hide").as_deref() == Some("1"),
             stashed: sys::setting("hide").as_deref() == Some("1"),
             drag_from: None,
@@ -434,6 +514,9 @@ fn main() {
         APP.store(p, Ordering::Release);
         let a = &mut *p;
         a.cmd = Some(media::spawn(hwnd.0 as isize, WM_APP_MEDIA, shared));
+        quotes::spawn_refresh(hwnd.0 as isize, WM_APP_QUOTES, a.quotes.clone());
+        a._batt_wake = Some(battery::spawn(hwnd.0 as isize, WM_APP_BATT, a.devices.clone()));
+        a.next_quote();
         a.update_monitor();
         a.sample_stats();
         if let Some(t) = sys::clipboard_text(hwnd) {
@@ -522,7 +605,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     T_TICK => a.tick(),
                     T_COLLAPSE => {
                         let _ = KillTimer(Some(hwnd), T_COLLAPSE);
-                        if !a.hovering && a.focus == Field::None {
+                        if !a.hovering && a.focus == Field::None && !tools::picking() {
                             a.set_expanded(false);
                         }
                     }
@@ -613,6 +696,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
                 let step = if d > 0 { -1 } else { 1 };
                 match a.view {
+                    View::Main => {
+                        a.page.set(if step > 0 { 1.0 } else { 0.0 }, 0.86);
+                        a.kick();
+                    }
                     View::Month => a.click(if step < 0 { Hit::Prev } else { Hit::Next }),
                     View::Year => a.click(if step < 0 { Hit::Prev } else { Hit::Next }),
                     View::Todo => {
@@ -649,6 +736,47 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_APP_QUOTES => {
+                a.q_order.clear();
+                a.next_quote();
+                if a.exp.p > 0.5 {
+                    a.render();
+                }
+                LRESULT(0)
+            }
+            WM_APP_BATT => {
+                if let Ok(g) = a.devices.lock() {
+                    a.devs = g.clone();
+                }
+                if a.exp.p > 0.5 {
+                    a.render();
+                }
+                LRESULT(0)
+            }
+            WM_APP_JOB => {
+                let st = a.job.lock().map(|g| g.clone()).unwrap_or(tools::JobState::Idle);
+                if let tools::JobState::Done(_, m) = &st {
+                    if !matches!(a.job_state, tools::JobState::Done(..)) {
+                        let m = m.clone();
+                        a.toast(&m);
+                    }
+                }
+                a.job_state = st;
+                a.render();
+                LRESULT(0)
+            }
+            WM_APP_PICK => {
+                a.finish_pick(wp.0 == 1);
+                LRESULT(0)
+            }
+            WM_MOUSEHWHEEL => {
+                let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
+                if a.view == View::Main {
+                    a.page.set(if d > 0 { 1.0 } else { 0.0 }, 0.86);
+                    a.kick();
+                }
+                LRESULT(0)
+            }
             WM_APP_MEDIA => {
                 a.media_changed();
                 LRESULT(0)
@@ -667,6 +795,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_DESTROY => {
                 a.remove_tray();
+                tools::stop_pick();
+                if a.notes_dirty {
+                    sys::save_notes(&a.notes);
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -713,6 +845,9 @@ impl App {
     // ---------- state changes ----------
 
     fn set_expanded(&mut self, on: bool) {
+        if on && self.exp.target < 0.5 && self.exp.p < 0.3 {
+            self.next_quote();
+        }
         if on {
             self.exp.set(1.0, 0.72);
         } else {
@@ -731,6 +866,9 @@ impl App {
     fn animating(&self) -> bool {
         self.exp.moving()
             || self.slide.moving()
+            || self.page.moving()
+            || tools::picking()
+            || (self.timer_flashing() && self.timer_end.is_none())
             || self.pw.moving()
             || self.fade < 1.0
             || (self.hov_t < 1.0 && self.hover != Hit::None)
@@ -792,6 +930,10 @@ impl App {
         let was_moving = self.exp.moving();
         self.exp.step(dt);
         self.slide.step(dt);
+        self.page.step(dt);
+        if tools::picking() {
+            self.pick_live = tools::pixel_under_cursor();
+        }
         if self.user_hidden && !self.slide.moving() {
             // finished swiping up: actually hide the window
             self.apply_hidden(true);
@@ -854,6 +996,7 @@ impl App {
 
     fn tick(&mut self) {
         self.sample_stats();
+        self.tools_tick();
         let fs = (self.user_hidden && !self.slide.moving()) || sys::fullscreen_app_active(self.hwnd);
         self.apply_hidden(fs);
         if !self.hidden {
@@ -868,7 +1011,7 @@ impl App {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
             }
-            if !self.animating() && self.exp.p > 0.5 {
+            if !self.animating() && (self.exp.p > 0.5 || self.timer_end.is_some()) {
                 self.render();
             }
         }
@@ -980,6 +1123,9 @@ impl App {
                     if self.focus != Field::None {
                         self.blur();
                     }
+                    if tools::picking() {
+                        tools::stop_pick();
+                    }
                     self.go(View::Main);
                 }
             }
@@ -1062,6 +1208,7 @@ impl App {
                 sys::save_todos(&self.todos);
                 self.todo_scroll = 0;
             }
+            other => self.click_tools(other),
         }
         self.kick();
     }
@@ -1101,6 +1248,10 @@ impl App {
     }
 
     fn on_char(&mut self, c: u32) {
+        if matches!(self.focus, Field::Notes | Field::Qr) {
+            self.tools_char(c);
+            return;
+        }
         if self.focus == Field::Todo {
             self.todo_char(c);
             return;
@@ -1381,6 +1532,7 @@ impl App {
         unsafe { self.rt().DrawEllipse(&e, self.color(c), w, None) }
     }
 
+    /// align: 0 left, 1 center, 2 right; 10+ = the same but word-wrapped from the top.
     fn fmt(&mut self, size: f32, weight: i32, align: u8, icon: bool) -> IDWriteTextFormat {
         let key = ((size * 10.0) as u32, weight, align, icon);
         if let Some(f) = self.fmts.get(&key) {
@@ -1400,11 +1552,17 @@ impl App {
                     w!("en-us"),
                 )
                 .unwrap();
-            let _ = f.SetTextAlignment(match align {
+            let _ = f.SetTextAlignment(match align % 10 {
                 1 => DWRITE_TEXT_ALIGNMENT_CENTER,
                 2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
                 _ => DWRITE_TEXT_ALIGNMENT_LEADING,
             });
+            if align >= 10 {
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                self.fmts.insert(key, f.clone());
+                return f;
+            }
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(&f) {
@@ -1703,7 +1861,13 @@ impl App {
             let panel = R::new(MARGIN, TOP, w, h);
             let pc = p.clamp(0.0, 1.0);
             let rad = lerp(PILL_H / 2.0, 30.0, pc).min(h / 2.0);
-            let bg = BLACK.mix(self.panel_bg(), smooth(pc * 1.4));
+            let mut bg = BLACK.mix(self.panel_bg(), smooth(pc * 1.4));
+            if self.timer_flashing() && self.timer_end.is_none() {
+                // "time's up": the pill gently pulses in the accent color
+                let t = self.t0.elapsed().as_secs_f32();
+                let pulse = 0.5 - 0.5 * (t * 5.0).cos();
+                bg = bg.mix(self.acc().a(1.0), 0.55 * pulse * (1.0 - pc));
+            }
             self.fill_rr(panel, rad, bg);
             if pc > 0.05 {
                 self.stroke_rr(panel.inset(0.5), rad, WHITE.a(0.09 * pc), 1.0);
@@ -1764,21 +1928,32 @@ impl App {
     }
 
     fn draw_pill(&mut self, panel: R) {
+        let timer = self.timer_end.is_some() || self.timer_flashing();
         if !self.mi.has {
+            self.draw_pill_timer(panel, false);
             return;
         }
         let art = R::new(panel.x + 7.0, panel.y + (panel.h - 22.0) / 2.0, 22.0, 22.0);
         self.art_or_placeholder(art, 6.0);
         let title = if self.mi.title.is_empty() { self.mi.app.clone() } else { self.mi.title.clone() };
-        let tr = R::new(art.x + art.w + 10.0, panel.y, panel.w - 80.0, panel.h);
+        let tr = R::new(art.x + art.w + 10.0, panel.y, panel.w - if timer { 120.0 } else { 80.0 }, panel.h);
         self.text(&title, tr, 12.5, 600, WHITE, 0);
-        let bars = self.acc().mix(WHITE, 0.55);
-        self.bars(panel.x + panel.w - 30.0, panel.cy(), 14.0, bars);
+        if timer {
+            self.draw_pill_timer(panel, true);
+        } else {
+            let bars = self.acc().mix(WHITE, 0.55);
+            self.bars(panel.x + panel.w - 30.0, panel.cy(), 14.0, bars);
+        }
     }
 
     fn draw_expanded(&mut self, ox: f32, oy: f32) {
         match self.view {
-            View::Main => self.draw_main(ox, oy),
+            View::Main => self.draw_pages(ox, oy),
+            View::Notes => self.draw_notes(ox, oy),
+            View::Timer => self.draw_timer(ox, oy),
+            View::Qr => self.draw_qr(ox, oy),
+            View::Picker => self.draw_picker(ox, oy),
+            View::Convert => self.draw_convert(ox, oy),
             View::Month => self.draw_month(ox, oy),
             View::Year => self.draw_year(ox, oy),
             View::Clip => self.draw_clip(ox, oy),
@@ -1788,6 +1963,8 @@ impl App {
         // label row
         let label = if let Some((t, _)) = &self.toast {
             t.clone()
+        } else if let Some(l) = self.tools_label() {
+            l
         } else {
             match self.hover {
                 Hit::MediaTile | Hit::MediaPlay | Hit::MediaPrev | Hit::MediaNext => {
@@ -1817,16 +1994,27 @@ impl App {
                         }
                     }
                     View::Main => "Tip: press F9 to hide or show BioIsland".into(),
+                    _ => String::new(),
                 },
             }
         };
         let lr = R::new(ox + PAD, oy + PANEL_H - 36.0, PANEL_W - 2.0 * PAD, 26.0);
         self.text(&label, lr, 12.0, 500, WHITE.a(0.72), 1);
         // page dots, like the reference
-        let dx = ox + PANEL_W - PAD - 14.0;
+        // page dots: click (or scroll) to switch between Home and Tools
+        let dx = ox + PANEL_W - PAD - 18.0;
         let dy = lr.cy();
-        self.circle(dx, dy, 2.6, WHITE.a(if self.view == View::Main { 0.9 } else { 0.35 }));
-        self.circle(dx + 9.0, dy, 2.6, WHITE.a(if self.view == View::Main { 0.35 } else { 0.9 }));
+        let pg = self.page.p.clamp(0.0, 1.0);
+        for i in 0..2u8 {
+            let on = if i == 0 { 1.0 - pg } else { pg };
+            let x = dx + i as f32 * 14.0;
+            let h = Hit::Dot(i);
+            let r = 2.8 + 0.8 * self.hv(h);
+            self.circle(x, dy, r, WHITE.a(0.35 + 0.55 * on));
+            if self.view == View::Main {
+                self.hit(R::new(x - 7.0, dy - 10.0, 14.0, 20.0), h);
+            }
+        }
     }
 
     fn draw_main(&mut self, ox: f32, oy: f32) {

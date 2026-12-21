@@ -14,6 +14,17 @@ A tiny native app that puts an iOS-style island at the top center of your main s
 - **To-do:** the checklist button opens your to-do list. Click the box to type an objective and press Enter. Click an item to check it off, hover it and click × to delete it, and use "Clear done" to remove the finished ones. The list is saved in `%APPDATA%\BioIsland\todos.txt`.
 - **Other buttons:** screen snip, calculator, File Explorer, Task Manager, Settings and Lock.
 - **Tray icon:** BioIsland sits in the system tray (click the ^ arrow by the clock if it's tucked away). Left-click it to hide or show the island, and right-click it for the menu.
+- **Two pages:** scroll down or click the dots in the bottom-right corner to switch from Home to **Tools**.
+- **Quote:** a quote from [greatquotes.org](https://greatquotes.org). BioIsland reads the list from the site's `script.js` at startup (with a built-in copy for when you're offline). Each time the island opens you get a new one, and clicking the card shows another.
+- **Notes:** a notepad that saves itself to `%APPDATA%\BioIsland\notes.txt`. "Open in Notepad" opens the same file.
+- **Devices:** battery levels for wireless devices that report one to Windows (most Bluetooth mice, keyboards, headphones and controllers). The card only appears when at least one device reports a battery. Devices on their own USB receiver usually don't share their battery with Windows.
+- **Tools:**
+  - **MP4 to MP3:** pick a video or audio file and get a 256 kbps MP3 next to it.
+  - **Shrink image:** pick a picture and get a smaller JPEG next to it (max 1920 px on the long side).
+  - **Make a GIF:** pick a video (10 fps, 480 px wide, first 15 seconds) or a picture.
+  - **Color picker:** click "Pick from screen", then click anywhere. The hex code is copied for you.
+  - **Timer:** presets from 1 to 60 minutes. While it runs, the countdown shows in the resting island, and it pulses when time is up.
+  - **QR code:** paste a link and save the code as a picture in your Pictures folder.
 - **Right-click the island** to turn "Start with Windows" or "Hide until pulled down from the top" on or off, or to quit.
 - **Hide mode:** the island stays out of sight. Hold the left mouse button at the very top-center edge of the screen and drag down to drop it in. It hides again when you move away. In hide mode, right-click that same top-center edge to open the menu.
 - **F9** swipes the island up out of sight, and F9 again swipes it back down. There is a tip about this at the bottom of the open panel and in the right-click menu.

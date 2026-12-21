@@ -154,6 +154,29 @@ pub fn parse_hex(s: &str) -> Option<u32> {
     u32::from_str_radix(&s, 16).ok()
 }
 
+pub fn notes_path() -> Option<std::path::PathBuf> {
+    let mut p = settings_path()?;
+    p.push("notes.txt");
+    Some(p)
+}
+
+pub fn load_notes() -> String {
+    notes_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.replace("\r\n", "\n")).unwrap_or_default()
+}
+
+pub fn save_notes(text: &str) {
+    if let Some(p) = notes_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        // CRLF so Notepad on older Windows shows the line breaks
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, text.replace('\n', "\r\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
 /// To-dos are stored one per line as `x<TAB>text` (done) or `-<TAB>text`.
 pub fn load_todos() -> Vec<(bool, String)> {
     let Some(mut p) = settings_path() else { return Vec::new() };
